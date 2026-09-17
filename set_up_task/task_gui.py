@@ -223,9 +223,16 @@ def save_lut_image(params: dict, path: Path) -> tuple:
     The display matrix (matrix * lut_scale) is normalised so its minimum maps to 0
     and its maximum maps to 512.  converter_lut_input=[0, 512] in Bonsai matches
     this range directly — no offset/scale encoding needed (offset=0, scale=1).
+
+    In instantaneous (position) mode the LUT is sampled directly as a position in
+    [0, 1] (see _generate_task_logic), so values are clipped to [0, 1] here before
+    normalisation — otherwise a gaussian that overshoots the 0-1 range would shift
+    what pixel 512 corresponds to and silently break the reward threshold.
     """
     matrix, _, _ = compute_lut_matrix(params)
     display = matrix * params.get("lut_scale", 1.0)
+    if params.get("instantaneous_mode"):
+        display = np.clip(display, 0.0, 1.0)
     tiff_max = float(display.max())
     if tiff_max > 0:
         float32 = (display / tiff_max * 512).astype(np.float32)
@@ -1629,7 +1636,9 @@ class ConfigTab(ttk.Frame):
             self._lut_ax.set_ylabel(ap_label, fontsize=8)
             inst = self._instantaneous_mode_var.get()
             if inst:
-                display = matrix * p.get("lut_scale", 1.0)
+                raw_display = matrix * p.get("lut_scale", 1.0)
+                display = np.clip(raw_display, 0.0, 1.0)
+                clipped = bool((raw_display < 0).any() or (raw_display > 1).any())
                 self._lut_im.set_cmap(_POS_CMAP)
                 self._lut_im.set_data(display)
                 self._lut_im.set_extent([lat_disp[0], lat_disp[-1], ap_disp[-1], ap_disp[0]])
@@ -1637,9 +1646,10 @@ class ConfigTab(ttk.Frame):
                 self._lut_cbar.set_label("Lickport Position (0→1)", fontsize=8)
                 n_g = len(p.get("lut_gaussians", []))
                 n_s = len(p.get("lut_steps", []))
+                warn = "  [capped — raw values exceeded 0-1]" if clipped else ""
                 self._lut_ax.set_title(
                     f"Position LUT  |  scale×{p['lut_scale']:.2f}  "
-                    f"{n_g}G + {n_s}S  [red = above threshold]",
+                    f"{n_g}G + {n_s}S{warn}",
                     fontsize=8,
                 )
             else:
