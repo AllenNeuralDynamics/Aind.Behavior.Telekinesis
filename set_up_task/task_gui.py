@@ -29,15 +29,24 @@ from pathlib import Path
 import matplotlib
 matplotlib.use("TkAgg")
 import copy
+import matplotlib.colors as mcolors
 import matplotlib.ticker as ticker
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from PIL import Image
 
-# Colormap for instantaneous mode: viridis for [0,1], vivid red above threshold
-_POS_CMAP = copy.copy(matplotlib.colormaps["viridis"])
-_POS_CMAP.set_over("#d32f2f")
+# Position-control LUT must never be 0 or negative — it's sampled directly as a
+# lickport position, and 0/negative would sit at or past "close" in a way that's
+# indistinguishable from an unset/invalid pixel. Values are clipped to (0, 1].
+_POS_MIN = 1e-3
+
+# Colormap for instantaneous (position) mode: viridis across (0, 1], with the very
+# top of the range (value == 1, "close position / rewarded") always shown in red,
+# so the reward position is easy to spot on the LUT image regardless of scale.
+_pos_colors = matplotlib.colormaps["viridis"](np.linspace(0, 1, 256))
+_pos_colors[-1] = mcolors.to_rgba("#d32f2f")
+_POS_CMAP = mcolors.ListedColormap(_pos_colors)
 
 import tkinter as tk
 from tkinter import messagebox, scrolledtext, simpledialog, ttk
@@ -225,14 +234,15 @@ def save_lut_image(params: dict, path: Path) -> tuple:
     this range directly — no offset/scale encoding needed (offset=0, scale=1).
 
     In instantaneous (position) mode the LUT is sampled directly as a position in
-    [0, 1] (see _generate_task_logic), so values are clipped to [0, 1] here before
-    normalisation — otherwise a gaussian that overshoots the 0-1 range would shift
-    what pixel 512 corresponds to and silently break the reward threshold.
+    (0, 1] (see _generate_task_logic), so values are clipped to [_POS_MIN, 1] here
+    before normalisation — otherwise a gaussian that overshoots that range would
+    shift what pixel 512 corresponds to and silently break the reward threshold,
+    and a value of exactly 0 would be indistinguishable from an unset pixel.
     """
     matrix, _, _ = compute_lut_matrix(params)
     display = matrix * params.get("lut_scale", 1.0)
     if params.get("instantaneous_mode"):
-        display = np.clip(display, 0.0, 1.0)
+        display = np.clip(display, _POS_MIN, 1.0)
     tiff_max = float(display.max())
     if tiff_max > 0:
         float32 = (display / tiff_max * 512).astype(np.float32)
@@ -1637,16 +1647,16 @@ class ConfigTab(ttk.Frame):
             inst = self._instantaneous_mode_var.get()
             if inst:
                 raw_display = matrix * p.get("lut_scale", 1.0)
-                display = np.clip(raw_display, 0.0, 1.0)
-                clipped = bool((raw_display < 0).any() or (raw_display > 1).any())
+                display = np.clip(raw_display, _POS_MIN, 1.0)
+                clipped = bool((raw_display < _POS_MIN).any() or (raw_display > 1.0).any())
                 self._lut_im.set_cmap(_POS_CMAP)
                 self._lut_im.set_data(display)
                 self._lut_im.set_extent([lat_disp[0], lat_disp[-1], ap_disp[-1], ap_disp[0]])
                 self._lut_im.set_clim(0, 1)
-                self._lut_cbar.set_label("Lickport Position (0→1)", fontsize=8)
+                self._lut_cbar.set_label("Lickport Position (0→1]", fontsize=8)
                 n_g = len(p.get("lut_gaussians", []))
                 n_s = len(p.get("lut_steps", []))
-                warn = "  [capped — raw values exceeded 0-1]" if clipped else ""
+                warn = "  [capped — raw values exceeded (0,1]]" if clipped else ""
                 self._lut_ax.set_title(
                     f"Position LUT  |  scale×{p['lut_scale']:.2f}  "
                     f"{n_g}G + {n_s}S{warn}",
