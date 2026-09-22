@@ -13,6 +13,11 @@ using AindBehaviorTelekinesisDataSchema;
 
 public class TrialTableVisualizer : BufferedVisualizer
 {
+    // Dear ImGui tables are hard-capped at 64 columns internally (IMGUI_TABLE_MAX_COLUMNS);
+    // exceeding it corrupts native table state instead of throwing, which later surfaces as
+    // an unrelated AccessViolationException during rendering. Leave headroom below the cap.
+    private const uint MaxHistory = 63;
+
     ImGuiControl imGuiCanvas;
     private uint history = 3;
     private float fontSize = 16.0f;
@@ -140,7 +145,7 @@ public class TrialTableVisualizer : BufferedVisualizer
         var visualizerBuilder = ExpressionBuilder.GetVisualizerElement(context.Source).Builder as TrialTableVisualizerBuilder;
         if (visualizerBuilder != null)
         {
-            history = visualizerBuilder.History;
+            history = Math.Min(visualizerBuilder.History, MaxHistory);
             fontSize = visualizerBuilder.FontSize;
         }
         imGuiCanvas = new ImGuiControl();
