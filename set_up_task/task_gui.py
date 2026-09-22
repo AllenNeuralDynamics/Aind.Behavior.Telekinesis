@@ -156,10 +156,10 @@ DEFAULT_PARAMS: dict = {
     "z_position":       0.0,
     # Camera parameters — per mouse
     "camera_exposure":  5000,
-    "camera_gain":      24.0,
+    "camera_gain":      18.0,
     "camera_gamma":     None,   # None = disabled; float = enabled
     "camera2_exposure": 5000,
-    "camera2_gain":     24.0,
+    "camera2_gain":     18.0,
     "camera2_gamma":    None,
 }
 
