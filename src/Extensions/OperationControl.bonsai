@@ -907,12 +907,13 @@
             <Expression xsi:type="rx:BehaviorSubject" TypeArguments="sys:Single">
               <rx:Name>SpoutPosition</rx:Name>
             </Expression>
-            <Expression xsi:type="Combinator">
-              <Combinator xsi:type="rx:DistinctUntilChanged" />
+            <Expression xsi:type="Annotation">
+              <Name>ThrottleLatest</Name>
+              <Text><![CDATA[Spout commands are rate-limited with ThrottleLatest instead of DistinctUntilChanged + GateInterval. GateInterval silently dropped the last command of a burst (e.g. the final move to the reference position), and DistinctUntilChanged then blocked re-sending that same value, so the spout could stay short of its target. ThrottleLatest always delivers the most recent value, and repeated values are allowed so ConfirmAxisArrival retries reach the motor.]]></Text>
             </Expression>
             <Expression xsi:type="Combinator">
-              <Combinator xsi:type="rx:GateInterval">
-                <rx:Interval>PT0.05S</rx:Interval>
+              <Combinator xsi:type="p6:ThrottleLatest">
+                <p6:Interval>PT0.05S</p6:Interval>
               </Combinator>
             </Expression>
             <Expression xsi:type="scr:ExpressionTransform">
@@ -1105,8 +1106,7 @@
             <Edge From="3" To="4" Label="Source1" />
             <Edge From="4" To="9" Label="Source1" />
             <Edge From="5" To="52" Label="Source1" />
-            <Edge From="52" To="6" Label="Source1" />
-            <Edge From="6" To="7" Label="Source1" />
+            <Edge From="52" To="7" Label="Source1" />
             <Edge From="7" To="8" Label="Source1" />
             <Edge From="8" To="9" Label="Source2" />
             <Edge From="9" To="12" Label="Source1" />
