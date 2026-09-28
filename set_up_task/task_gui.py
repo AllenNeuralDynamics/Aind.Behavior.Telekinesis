@@ -125,7 +125,6 @@ DEFAULT_PARAMS: dict = {
     "lick_response_time":    4.0,
     "inter_trial_interval":  2.0,
     "reward_size":           1.0,
-    "reward_delay":          0.1,
     "far_position":          5.0,
     "close_position":        14.5,
     "mouse_motor_hard_limit": 15.0,
@@ -655,6 +654,9 @@ class ConfigTab(ttk.Frame):
         self._lut_display:  "np.ndarray | None" = None
         self._lut_lat_disp: "np.ndarray | None" = None
         self._lut_ap_disp:  "np.ndarray | None" = None
+        self._lut_lat_unit: str = "au"
+        self._lut_ap_unit:  str = "au"
+        self._lut_value_label: str = "value"
         self._build_ui()
         self._refresh_mouse_list()
 
@@ -729,7 +731,6 @@ class ConfigTab(ttk.Frame):
             ("lick_response_time",    "Lick Response (s)",      4.0,  0.1,     60,   0.5),
             ("inter_trial_interval",  "ITI (s)",                2.0,  0.1,     60,   0.5),
             ("reward_size",           "Reward (µL)",            1.0,  0.1,     20,   0.1),
-            ("reward_delay",          "Reward Delay (s)",       0.1,  0.0,      5,  0.05),
             ("far_position",          "Far Position (mm)",      5.0,  0,       30,   0.5),
             ("close_position",        "Close Position (mm)",   14.5,  0,       30,   0.5),
             ("mouse_motor_hard_limit","Motor Limit (mm)",      15.0,  0,       30,   0.5),
@@ -1090,7 +1091,7 @@ class ConfigTab(ttk.Frame):
 
     _BLOCK_KEYS = {
         "trial_number", "trial_length", "action_duration", "lick_response_time",
-        "inter_trial_interval", "reward_size", "reward_delay", "far_position", "close_position",
+        "inter_trial_interval", "reward_size", "far_position", "close_position",
         "quiescence_duration", "quiescence_threshold",
         "is_operant", "instantaneous_mode", "motor_feedback",
         "lut_offset", "lut_scale",
@@ -1583,7 +1584,12 @@ class ConfigTab(ttk.Frame):
             col = int(min(max(col, 0), n_cols - 1))
             row = int(min(max(row, 0), n_rows - 1))
             val = self._lut_display[row, col]
-            self._lut_hover_var.set(f"x={x:.3g}   y={y:.3g}   value={val:.4g}")
+            lat_unit = getattr(self, "_lut_lat_unit", "au")
+            ap_unit = getattr(self, "_lut_ap_unit", "au")
+            value_label = getattr(self, "_lut_value_label", "value")
+            self._lut_hover_var.set(
+                f"lateral={x:.3g} {lat_unit}   AP={y:.3g} {ap_unit}   {value_label}={val:.4g}"
+            )
         except Exception:
             self._lut_hover_var.set("")
 
@@ -1644,6 +1650,8 @@ class ConfigTab(ttk.Frame):
 
             self._lut_ax.set_xlabel(lat_label, fontsize=8)
             self._lut_ax.set_ylabel(ap_label, fontsize=8)
+            self._lut_lat_unit = "g" if (cal and "lat" in cal) else "au"
+            self._lut_ap_unit = "g" if (cal and "ap" in cal) else "au"
             inst = self._instantaneous_mode_var.get()
             if inst:
                 raw_display = matrix * p.get("lut_scale", 1.0)
@@ -1654,6 +1662,7 @@ class ConfigTab(ttk.Frame):
                 self._lut_im.set_extent([lat_disp[0], lat_disp[-1], ap_disp[-1], ap_disp[0]])
                 self._lut_im.set_clim(0, 1)
                 self._lut_cbar.set_label("Lickport Position (0→1]", fontsize=8)
+                self._lut_value_label = "position"
                 n_g = len(p.get("lut_gaussians", []))
                 n_s = len(p.get("lut_steps", []))
                 warn = "  [capped — raw values exceeded (0,1]]" if clipped else ""
@@ -1671,6 +1680,7 @@ class ConfigTab(ttk.Frame):
                 self._lut_im.set_extent([lat_disp[0], lat_disp[-1], ap_disp[-1], ap_disp[0]])
                 self._lut_im.set_clim(display.min(), display.max())
                 self._lut_cbar.set_label("Speed (mm/s)", fontsize=8)
+                self._lut_value_label = "speed (mm/s)"
                 self._lut_ax.set_title(
                     f"Speed LUT  |  offset={p['lut_offset']:.2f}  scale×{p['lut_scale']:.2f}  "
                     f"{n_g}G + {n_s}S",
@@ -1778,7 +1788,6 @@ class ConfigTab(ttk.Frame):
         ("lick_response_time",   "Response time (s)"),
         ("inter_trial_interval", "ITI (s)"),
         ("reward_size",          "Reward (µL)"),
-        ("reward_delay",         "Reward delay (s)"),
         ("far_position",         "Far pos (mm)"),
         ("close_position",       "Close pos (mm)"),
         ("quiescence_duration",  "Quiescence dur (s)"),
@@ -2041,27 +2050,17 @@ class ConfigTab(ttk.Frame):
                 else None
             )
 
-            instantaneous = bool(bp.get("instantaneous_mode"))
-            if instantaneous:
-                # Instantaneous mode samples the LUT directly as a position (not a
-                # speed to integrate). The LUT is authored so that a display value
-                # of 1 marks "close position, rewarded" — after save_lut_image's
-                # normalisation that display value lands at pixel 512 / lut_max.
-                upper_threshold = 512 / lut_max
-            else:
-                upper_threshold = 512 * (close_pos - far_pos) / lut_max
-
             prototype_trial = tl.Action(
                 reward_probability=tl.scalar_value(1),
                 reward_amount=tl.scalar_value(bp["reward_size"]),
-                reward_delay=tl.scalar_value(bp.get("reward_delay", 0.1)),
+                reward_delay=tl.scalar_value(0),
                 action_duration=tl.scalar_value(bp.get("action_duration", 0.1)),
                 is_operant=bool(bp.get("is_operant", False)),
                 time_to_collect=tl.scalar_value(bp["lick_response_time"]),
                 lower_action_threshold=tl.scalar_value(0),
-                upper_action_threshold=tl.scalar_value(upper_threshold),
+                upper_action_threshold=tl.scalar_value(512 * (close_pos - far_pos) / lut_max),
                 continuous_feedback=feedback,
-                action_type="instantaneous" if instantaneous else "integrated",
+                action_type="instantaneous" if bp.get("instantaneous_mode") else "integrated",
             )
 
             block_generators.append(tl.BlockGenerator(
@@ -2645,7 +2644,7 @@ class RigTab(ttk.Frame):
                 rig = json.load(f)
 
             def _port(section):
-                return rig.get(section, {}).get("port_name", "")
+                return (rig.get(section) or {}).get("port_name", "")
 
             self._port_vars["port_behavior"].set(_port("harp_behavior"))
             self._port_vars["port_load_cells"].set(_port("harp_load_cells"))
@@ -2747,6 +2746,12 @@ class RigTab(ttk.Frame):
         def _set_port(section, value):
             if section in rig and rig[section] is not None:
                 rig[section]["port_name"] = value
+
+        if rig.get("harp_load_cells") is None and self._port_vars["port_load_cells"].get():
+            rig["harp_load_cells"] = {
+                "device_type": "LoadCells", "calibration": {"date": None, "channels": []},
+                "who_am_i": 1232, "serial_number": None,
+            }
 
         _set_port("harp_behavior",       self._port_vars["port_behavior"].get())
         _set_port("harp_load_cells",     self._port_vars["port_load_cells"].get())
