@@ -180,6 +180,90 @@ DEFAULT_RIG: dict = {
     "data_directory":   "C:\\Data",
 }
 
+
+def build_default_rig_json() -> dict:
+    """Build a fresh rig JSON dict from the pydantic models, mirroring
+    mock_rig() in set_up_isometric_task.py. Used when no rig JSON exists yet."""
+    import os
+    from aind_behavior_services.rig import cameras, harp
+    from aind_behavior_services.rig.aind_manipulator import (
+        AindManipulatorCalibration,
+        Axis,
+        AxisConfiguration,
+        ManipulatorPosition,
+        MotorOperationMode,
+    )
+    from aind_behavior_services.rig.water_valve import Measurement, calibrate_water_valves
+    import aind_behavior_services.rig.load_cells as lcc
+    from aind_behavior_telekinesis.rig import (
+        AindBehaviorTelekinesisRig,
+        AindManipulatorDevice,
+        Networking,
+        RigCalibration,
+        ZmqConnection,
+    )
+
+    manipulator_calibration = AindManipulatorCalibration(
+        full_step_to_mm=ManipulatorPosition(x=0.010, y1=0.020, y2=0.020, z=0.010),
+        axis_configuration=[
+            AxisConfiguration(
+                axis=Axis.Y1, min_limit=-1,
+                max_limit=DEFAULT_PARAMS.get("mouse_motor_hard_limit", 15.0),
+                motor_operation_mode=MotorOperationMode[DEFAULT_RIG["motor_mode"]],
+            ),
+            AxisConfiguration(axis=Axis.X, min_limit=-1, max_limit=21),
+            AxisConfiguration(axis=Axis.Z, min_limit=-1, max_limit=21),
+        ],
+        homing_order=[Axis.Y1, Axis.X, Axis.Z],
+        initial_position=ManipulatorPosition(y1=0, y2=0, x=0, z=0),
+    )
+
+    measurements = [
+        Measurement(valve_open_interval=1, valve_open_time=1, water_weight=[1, 1], repeat_count=200),
+        Measurement(valve_open_interval=2, valve_open_time=2, water_weight=[2, 2], repeat_count=200),
+    ]
+    water_valve_calibration = calibrate_water_valves(measurements)
+
+    rig = AindBehaviorTelekinesisRig(
+        rig_name=DEFAULT_RIG["rig_name"],
+        computer_name=os.getenv("COMPUTERNAME", "UnknownComputer"),
+        data_directory=DEFAULT_RIG["data_directory"],
+        triggered_camera_controller=cameras.CameraController[cameras.SpinnakerCamera](
+            frame_rate=DEFAULT_RIG["camera_frame_rate"],
+            cameras={
+                "MainCamera": cameras.SpinnakerCamera(
+                    serial_number=DEFAULT_RIG["camera_serial"],
+                    binning=2,
+                    exposure=DEFAULT_PARAMS["camera_exposure"],
+                    gain=DEFAULT_PARAMS["camera_gain"],
+                    video_writer=cameras.VideoWriterFfmpeg(),
+                    adc_bit_depth=None,
+                )
+            },
+        ),
+        harp_load_cells=lcc.LoadCells(port_name=DEFAULT_RIG["port_load_cells"]),
+        harp_behavior=harp.HarpBehavior(port_name=DEFAULT_RIG["port_behavior"]),
+        harp_lickometer=harp.HarpLicketySplit(port_name=DEFAULT_RIG["port_lickometer"]),
+        harp_clock_generator=harp.HarpWhiteRabbit(port_name=DEFAULT_RIG["port_clock"]),
+        harp_analog_input=None,
+        manipulator=AindManipulatorDevice(
+            port_name=DEFAULT_RIG["port_manipulator"],
+            calibration=manipulator_calibration,
+            spout_axis=Axis.Y1,
+        ),
+        calibration=RigCalibration(water_valve=water_valve_calibration),
+        networking=Networking(
+            zmq_publisher=ZmqConnection(
+                connection_string=DEFAULT_RIG["zmq_connection"],
+                topic=DEFAULT_RIG["zmq_topic"],
+            )
+        ),
+        ophys_interface=None,
+    )
+    rig_json = json.loads(rig.model_dump_json())
+    rig_json["backup_root"] = DEFAULT_RIG["backup_root"]
+    return rig_json
+
 # ── LUT helpers ────────────────────────────────────────────────────────────────
 
 def gaussian_2d(x_lat, x_ap, peak, trough, center_lat, center_ap, sigma_lat, sigma_ap):
@@ -1984,6 +2068,9 @@ class ConfigTab(ttk.Frame):
         data_directory = "C:\\Data"
         # Block 0 drives initial motor position (spout starts at close_pos)
         block0 = {**p, **self._blocks[0]}
+        if not rig_path.exists():
+            with open(rig_path, "w", encoding="utf-8") as f:
+                json.dump(build_default_rig_json(), f, indent=2)
         if rig_path.exists():
             with open(rig_path, encoding="utf-8") as f:
                 rig_json = json.load(f)
@@ -2751,10 +2838,13 @@ class RigTab(ttk.Frame):
             messagebox.showerror("Rig Save Error", str(exc), parent=self)
 
     def _save_rig(self):
-        if not self.RIG_PATH.exists():
-            raise FileNotFoundError(f"{self.RIG_PATH} not found")
-        with open(self.RIG_PATH, encoding="utf-8") as f:
-            rig = json.load(f)
+        if self.RIG_PATH.exists():
+            with open(self.RIG_PATH, encoding="utf-8") as f:
+                rig = json.load(f)
+        else:
+            # First save: start from a full default rig built from the pydantic models
+            rig = build_default_rig_json()
+            self.RIG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
         def _set_port(section, value):
             if section in rig and rig[section] is not None:
