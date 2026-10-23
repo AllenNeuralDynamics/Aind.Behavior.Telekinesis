@@ -155,12 +155,12 @@ DEFAULT_PARAMS: dict = {
     "x_position":       0.0,
     "z_position":       0.0,
     # Camera parameters — per mouse
-    "camera_exposure":  5000,
-    "camera_gain":      12.0,
-    "camera_gamma":     None,   # None = disabled; float = enabled
-    "camera2_exposure": 5000,
-    "camera2_gain":     12.0,
-    "camera2_gamma":    None,
+    "camera_exposure":  8000,
+    "camera_gain":      18.0,
+    "camera_gamma":     0.5,    # None = disabled; float = enabled
+    "camera2_exposure": 8000,
+    "camera2_gain":     18.0,
+    "camera2_gamma":    0.5,
 }
 
 # ── Default rig settings (global, not per-mouse) ──────────────────────────────
@@ -173,8 +173,14 @@ DEFAULT_RIG: dict = {
     "port_clock":       "COM9",
     "port_manipulator": "COM10",
     "motor_mode":       "QUIET",   # "QUIET" or "DYNAMIC"
+    "camera_name":      "SideCamera",
     "camera_serial":    "25312141",
-    "camera_frame_rate": 80,
+    "camera2_enabled":  True,
+    "camera2_name":     "FrontCamera",
+    "camera2_serial":   "25380286",
+    "camera_frame_rate": 100,
+    # Load-cell offset/calibration channels (Behavior_0 uses only ch 0, inverted)
+    "lc_channels": [{"channel": 0, "offset": 0, "baseline": 0.0, "slope": -1.0}],
     "zmq_connection":   "@tcp://localhost:5556",
     "zmq_topic":        "Telekinesis",
     "data_directory":   "C:\\Data",
@@ -224,24 +230,42 @@ def build_default_rig_json() -> dict:
     ]
     water_valve_calibration = calibrate_water_valves(measurements)
 
+    cams = {
+        DEFAULT_RIG["camera_name"]: cameras.SpinnakerCamera(
+            serial_number=DEFAULT_RIG["camera_serial"],
+            binning=2,
+            exposure=DEFAULT_PARAMS["camera_exposure"],
+            gain=DEFAULT_PARAMS["camera_gain"],
+            gamma=DEFAULT_PARAMS["camera_gamma"],
+            video_writer=cameras.VideoWriterFfmpeg(),
+            adc_bit_depth=None,
+        )
+    }
+    if DEFAULT_RIG["camera2_enabled"]:
+        cams[DEFAULT_RIG["camera2_name"]] = cameras.SpinnakerCamera(
+            serial_number=DEFAULT_RIG["camera2_serial"],
+            binning=2,
+            exposure=DEFAULT_PARAMS["camera2_exposure"],
+            gain=DEFAULT_PARAMS["camera2_gain"],
+            gamma=DEFAULT_PARAMS["camera2_gamma"],
+            video_writer=cameras.VideoWriterFfmpeg(),
+            adc_bit_depth=None,
+        )
+
     rig = AindBehaviorTelekinesisRig(
         rig_name=DEFAULT_RIG["rig_name"],
         computer_name=os.getenv("COMPUTERNAME", "UnknownComputer"),
         data_directory=DEFAULT_RIG["data_directory"],
         triggered_camera_controller=cameras.CameraController[cameras.SpinnakerCamera](
             frame_rate=DEFAULT_RIG["camera_frame_rate"],
-            cameras={
-                "MainCamera": cameras.SpinnakerCamera(
-                    serial_number=DEFAULT_RIG["camera_serial"],
-                    binning=2,
-                    exposure=DEFAULT_PARAMS["camera_exposure"],
-                    gain=DEFAULT_PARAMS["camera_gain"],
-                    video_writer=cameras.VideoWriterFfmpeg(),
-                    adc_bit_depth=None,
-                )
-            },
+            cameras=cams,
         ),
-        harp_load_cells=lcc.LoadCells(port_name=DEFAULT_RIG["port_load_cells"]),
+        harp_load_cells=lcc.LoadCells(
+            port_name=DEFAULT_RIG["port_load_cells"],
+            calibration=lcc.LoadCellsCalibration(
+                channels=[lcc.LoadCellChannelCalibration(**ch) for ch in DEFAULT_RIG["lc_channels"]]
+            ),
+        ),
         harp_behavior=harp.HarpBehavior(port_name=DEFAULT_RIG["port_behavior"]),
         harp_lickometer=harp.HarpLicketySplit(port_name=DEFAULT_RIG["port_lickometer"]),
         harp_clock_generator=harp.HarpWhiteRabbit(port_name=DEFAULT_RIG["port_clock"]),
@@ -2619,14 +2643,15 @@ class RigTab(ttk.Frame):
         for _ch in range(8):
             _row = ttk.Frame(lcg)
             _row.pack(fill="x", padx=4, pady=1)
-            _en  = tk.BooleanVar(value=_ch < 3)
+            _lc_def = next((c for c in DEFAULT_RIG["lc_channels"] if c["channel"] == _ch), None)
+            _en  = tk.BooleanVar(value=_lc_def is not None)
             ttk.Checkbutton(_row, variable=_en).pack(side="left")
             ttk.Label(_row, text=str(_ch), width=3).pack(side="left")
-            _off = tk.IntVar(value=0)
+            _off = tk.IntVar(value=(_lc_def or {}).get("offset", 0))
             ttk.Spinbox(_row, from_=-255, to=255, textvariable=_off, width=6).pack(side="left")
-            _base = tk.StringVar(value="0.0")
+            _base = tk.StringVar(value=str((_lc_def or {}).get("baseline", 0.0)))
             ttk.Entry(_row, textvariable=_base, width=8).pack(side="left", padx=(2, 0))
-            _slope = tk.StringVar(value="1.0")
+            _slope = tk.StringVar(value=str((_lc_def or {}).get("slope", 1.0)))
             ttk.Entry(_row, textvariable=_slope, width=7).pack(side="left", padx=(2, 0))
             self._lc_channel_vars.append({
                 "enabled": _en, "offset": _off,
@@ -2652,12 +2677,12 @@ class RigTab(ttk.Frame):
         # Main camera (global settings — not per-mouse)
         cg = ttk.LabelFrame(right, text="Main Camera (Global Settings)")
         cg.pack(fill="x", pady=(0, 6))
-        self._cam_name_var   = self._entry_row(cg, "Camera Name:", "MainCamera")
-        self._cam_serial_var = self._entry_row(cg, "Serial Number:", "25312141")
+        self._cam_name_var   = self._entry_row(cg, "Camera Name:", DEFAULT_RIG["camera_name"])
+        self._cam_serial_var = self._entry_row(cg, "Serial Number:", DEFAULT_RIG["camera_serial"])
         row = ttk.Frame(cg)
         row.pack(fill="x", pady=2, padx=4)
         ttk.Label(row, text="Frame Rate (fps):", width=20, anchor="e").pack(side="left")
-        self._cam_fps_var = tk.DoubleVar(value=80)
+        self._cam_fps_var = tk.DoubleVar(value=DEFAULT_RIG["camera_frame_rate"])
         ttk.Spinbox(row, from_=1, to=500, increment=5,
                     textvariable=self._cam_fps_var, width=9, format="%.0f").pack(side="left", padx=(4, 0))
 
@@ -2673,11 +2698,11 @@ class RigTab(ttk.Frame):
         c2g.pack(fill="x", pady=(0, 6))
         en_row = ttk.Frame(c2g)
         en_row.pack(fill="x", pady=2, padx=4)
-        self._cam2_enabled_var = tk.BooleanVar(value=False)
+        self._cam2_enabled_var = tk.BooleanVar(value=DEFAULT_RIG["camera2_enabled"])
         ttk.Checkbutton(en_row, text="Enable second camera",
                         variable=self._cam2_enabled_var).pack(side="left")
-        self._cam2_name_var   = self._entry_row(c2g, "Camera Name:", "SecondCamera")
-        self._cam2_serial_var = self._entry_row(c2g, "Serial Number:", "25380286")
+        self._cam2_name_var   = self._entry_row(c2g, "Camera Name:", DEFAULT_RIG["camera2_name"])
+        self._cam2_serial_var = self._entry_row(c2g, "Serial Number:", DEFAULT_RIG["camera2_serial"])
 
         # Info label
         info = ttk.Label(right,
@@ -2775,16 +2800,16 @@ class RigTab(ttk.Frame):
                 cam1_name, cam1 = cam_items[0]
                 self._cam_name_var.set(cam1_name)
                 self._cam_serial_var.set(cam1.get("serial_number", ""))
-                self._cam_fps_var.set(cam_ctrl.get("frame_rate", 80))
+                self._cam_fps_var.set(cam_ctrl.get("frame_rate", DEFAULT_RIG["camera_frame_rate"]))
                 self._cam_bin_var.set(cam1.get("binning", 2))
             else:
-                self._cam_fps_var.set(cam_ctrl.get("frame_rate", 80))
+                self._cam_fps_var.set(cam_ctrl.get("frame_rate", DEFAULT_RIG["camera_frame_rate"]))
 
             if len(cam_items) >= 2:
                 cam2_name, cam2 = cam_items[1]
                 self._cam2_enabled_var.set(True)
                 self._cam2_name_var.set(cam2_name)
-                self._cam2_serial_var.set(cam2.get("serial_number", "25380286"))
+                self._cam2_serial_var.set(cam2.get("serial_number", DEFAULT_RIG["camera2_serial"]))
             else:
                 self._cam2_enabled_var.set(False)
 
