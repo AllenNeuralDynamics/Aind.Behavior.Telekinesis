@@ -181,6 +181,15 @@ DEFAULT_RIG: dict = {
     "camera_frame_rate": 100,
     # Load-cell offset/calibration channels (Behavior_0 uses only ch 0, inverted)
     "lc_channels": [{"channel": 0, "offset": 0, "baseline": 0.0, "slope": -1.0}],
+    "x_max_limit":      21.0,
+    "z_max_limit":      21.0,
+    # Input channel feeding each task action (LUT axis). Which physical direction
+    # each channel measures will come from the load-cell calibration.
+    "action_sources": {
+        "action0": {"source": "LoadCell", "channel": 1},
+        "action1": {"source": "LoadCell", "channel": 0},
+    },
+    "ophys_interface":  None,   # None, or {"interface": "bergamo"|"slap2p", "delay_trial": ..., ...}
     "zmq_connection":   "@tcp://localhost:5556",
     "zmq_topic":        "Telekinesis",
     "data_directory":   "C:\\Data",
@@ -217,8 +226,8 @@ def build_default_rig_json() -> dict:
                 max_limit=DEFAULT_PARAMS.get("mouse_motor_hard_limit", 15.0),
                 motor_operation_mode=MotorOperationMode[DEFAULT_RIG["motor_mode"]],
             ),
-            AxisConfiguration(axis=Axis.X, min_limit=-1, max_limit=21),
-            AxisConfiguration(axis=Axis.Z, min_limit=-1, max_limit=21),
+            AxisConfiguration(axis=Axis.X, min_limit=-1, max_limit=DEFAULT_RIG["x_max_limit"]),
+            AxisConfiguration(axis=Axis.Z, min_limit=-1, max_limit=DEFAULT_RIG["z_max_limit"]),
         ],
         homing_order=[Axis.Y1, Axis.X, Axis.Z],
         initial_position=ManipulatorPosition(y1=0, y2=0, x=0, z=0),
@@ -282,11 +291,46 @@ def build_default_rig_json() -> dict:
                 topic=DEFAULT_RIG["zmq_topic"],
             )
         ),
-        ophys_interface=None,
+        ophys_interface=DEFAULT_RIG["ophys_interface"],
     )
     rig_json = json.loads(rig.model_dump_json())
     rig_json["backup_root"] = DEFAULT_RIG["backup_root"]
+    rig_json["action_sources"] = deepcopy(DEFAULT_RIG["action_sources"])
     return rig_json
+
+
+# Selectable action-source channels: dropdown label → {source, channel}.
+# Ranges follow task_logic: LoadCellChannel 0–7, behavior analog input 0–1.
+ACTION_SOURCE_OPTIONS: dict = {
+    **{f"Load cell {ch}": {"source": "LoadCell", "channel": ch} for ch in range(8)},
+    **{f"Analog input {ch}": {"source": "BehaviorAnalogInput", "channel": ch} for ch in range(2)},
+}
+
+
+def action_source_label(spec: dict) -> str:
+    for label, opt in ACTION_SOURCE_OPTIONS.items():
+        if opt["source"] == spec.get("source") and opt["channel"] == int(spec.get("channel", -1)):
+            return label
+    raise ValueError(f"Unknown action source {spec}")
+
+
+def load_action_sources() -> dict:
+    """Read the action0/action1 source mapping from the rig JSON (custom
+    'action_sources' key), falling back to DEFAULT_RIG."""
+    sources = deepcopy(DEFAULT_RIG["action_sources"])
+    try:
+        with open(LOCAL_DIR / "AindBehaviorTelekinesisRig.json", encoding="utf-8") as f:
+            sources.update(json.load(f).get("action_sources") or {})
+    except Exception:
+        pass
+    return sources
+
+
+def make_action_source(spec: dict):
+    import aind_behavior_telekinesis.task_logic as tl
+    if spec.get("source") == "BehaviorAnalogInput":
+        return tl.BehaviorAnalogInputActionSource(channel=int(spec.get("channel", 0)))
+    return tl.LoadCellActionSource(channel=int(spec.get("channel", 0)))
 
 # ── LUT helpers ────────────────────────────────────────────────────────────────
 
@@ -2143,6 +2187,7 @@ class ConfigTab(ttk.Frame):
 
         block_generators = []
         action_luts: dict = {}
+        action_sources = load_action_sources()
 
         for i, block_dict in enumerate(blocks):
             bp        = {**mouse_p, **block_dict}
@@ -2200,10 +2245,9 @@ class ConfigTab(ttk.Frame):
                         has_cue=True,
                         action=prototype_trial,
                     ),
-                    # Channel 0 is physically the AP load-cell axis and channel 1 is physically
-                    # Lateral, so they're swapped here to match Action0=Lateral, Action1=AP.
-                    action_source_0=tl.LoadCellActionSource(channel=1),
-                    action_source_1=tl.LoadCellActionSource(channel=0),
+                    # Input channel for each action is set in the Rig tab (rig JSON 'action_sources').
+                    action_source_0=make_action_source(action_sources["action0"]),
+                    action_source_1=make_action_source(action_sources["action1"]),
                     sampler=tl.LutSampler2D(lut_reference=lut_ref),
                 ),
             ))
@@ -2579,6 +2623,8 @@ class RigTab(ttk.Frame):
     RIG_PATH = LOCAL_DIR / "AindBehaviorTelekinesisRig.json"
 
     MOTOR_MODES = {"QUIET": 0, "DYNAMIC": 1}
+    AXIS_X, AXIS_Z = 1, 4   # aind_manipulator.Axis values
+    OPHYS_TYPES = ["none", "bergamo", "slap2p"]
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -2619,15 +2665,27 @@ class RigTab(ttk.Frame):
             self._port_vars[key] = var
 
         # Motor mode
-        mg = ttk.LabelFrame(left, text="Manipulator (Y1)")
+        mg = ttk.LabelFrame(left, text="Manipulator")
         mg.pack(fill="x", pady=(0, 6))
         row = ttk.Frame(mg)
-        row.pack(fill="x", padx=4, pady=4)
-        ttk.Label(row, text="Operation Mode:", width=18, anchor="e").pack(side="left")
+        row.pack(fill="x", padx=4, pady=(4, 2))
+        ttk.Label(row, text="Y1 Operation Mode:", width=18, anchor="e").pack(side="left")
         self._motor_mode_var = tk.StringVar(value="QUIET")
         ttk.Combobox(row, textvariable=self._motor_mode_var,
                      values=list(self.MOTOR_MODES.keys()),
                      state="readonly", width=10).pack(side="left", padx=(4, 0))
+        self._axis_max_vars: dict = {}
+        for _ax, _label, _key in [(self.AXIS_X, "X Max Limit (mm):", "x_max_limit"),
+                                  (self.AXIS_Z, "Z Max Limit (mm):", "z_max_limit")]:
+            row = ttk.Frame(mg)
+            row.pack(fill="x", padx=4, pady=2)
+            ttk.Label(row, text=_label, width=18, anchor="e").pack(side="left")
+            _v = tk.DoubleVar(value=DEFAULT_RIG[_key])
+            ttk.Spinbox(row, from_=0, to=100, increment=0.5, textvariable=_v,
+                        width=8, format="%.1f").pack(side="left", padx=(4, 0))
+            self._axis_max_vars[_ax] = _v
+        ttk.Label(mg, text="Y1 limit and start position are per-mouse (Task Config tab).",
+                  foreground="gray").pack(anchor="w", padx=4, pady=(0, 4))
 
         # Load cell calibration channels
         lcg = ttk.LabelFrame(left, text="Load Cell Calibration Channels")
@@ -2741,6 +2799,49 @@ class RigTab(ttk.Frame):
                    command=lambda: self._refresh_cal_display(self._rig_name_var.get().strip())
                    ).pack(anchor="w", padx=4, pady=(4, 4))
 
+        # ── Third column: task wiring + imaging ───────────────────────────────
+        third = ttk.Frame(top)
+        third.pack(side="left", fill="y", padx=(8, 0))
+
+        ag = ttk.LabelFrame(third, text="Task Axis Mapping (Action Sources)")
+        ag.pack(fill="x", pady=(0, 6))
+        self._action_src_vars: dict = {}
+        for key, label in [("action0", "Action 0:"), ("action1", "Action 1:")]:
+            row = ttk.Frame(ag)
+            row.pack(fill="x", padx=4, pady=2)
+            ttk.Label(row, text=label, width=10, anchor="e").pack(side="left")
+            var = tk.StringVar(value=action_source_label(DEFAULT_RIG["action_sources"][key]))
+            ttk.Combobox(row, textvariable=var, values=list(ACTION_SOURCE_OPTIONS),
+                         state="readonly", width=16).pack(side="left", padx=(4, 0))
+            self._action_src_vars[key] = var
+        ttk.Label(ag, text="Applied to the task logic at session start.",
+                  foreground="gray", justify="left").pack(anchor="w", padx=4, pady=(0, 4))
+
+        og = ttk.LabelFrame(third, text="Ophys Interface")
+        og.pack(fill="x", pady=(0, 6))
+        row = ttk.Frame(og)
+        row.pack(fill="x", padx=4, pady=2)
+        ttk.Label(row, text="Interface:", width=17, anchor="e").pack(side="left")
+        self._ophys_type_var = tk.StringVar(value="none")
+        ttk.Combobox(row, textvariable=self._ophys_type_var, values=self.OPHYS_TYPES,
+                     state="readonly", width=10).pack(side="left", padx=(4, 0))
+        self._ophys_vars: dict = {}
+        self._ophys_rows: dict = {}
+        for key, label, default, only in [
+            ("delay_trial",       "Trial Delay (s):",       0.0, None),
+            ("delay_ready_start", "Ready→Start Delay (s):", 0.2, "slap2p"),
+            ("timeout_for_error", "Ready Timeout (s):",     5.0, "slap2p"),
+        ]:
+            row = ttk.Frame(og)
+            ttk.Label(row, text=label, width=17, anchor="e").pack(side="left")
+            v = tk.DoubleVar(value=default)
+            ttk.Spinbox(row, from_=0, to=1000, increment=0.1, textvariable=v,
+                        width=8, format="%.2f").pack(side="left", padx=(4, 0))
+            self._ophys_vars[key] = v
+            self._ophys_rows[key] = (row, only)
+        self._ophys_type_var.trace_add("write", lambda *_: self._refresh_ophys_rows())
+        self._refresh_ophys_rows()
+
         # ── Bottom buttons ─────────────────────────────────────────────────────
         bf = ttk.Frame(self)
         bf.pack(fill="x", padx=8, pady=(0, 6))
@@ -2748,6 +2849,14 @@ class RigTab(ttk.Frame):
         ttk.Button(bf, text="Save Rig JSON",         command=self._on_save).pack(side="left", padx=6)
         self._status_lbl = ttk.Label(bf, text="", foreground="gray")
         self._status_lbl.pack(side="left", padx=8)
+
+    def _refresh_ophys_rows(self):
+        kind = self._ophys_type_var.get()
+        for row, _ in self._ophys_rows.values():
+            row.pack_forget()
+        for row, only in self._ophys_rows.values():
+            if kind != "none" and (only is None or only == kind):
+                row.pack(fill="x", padx=4, pady=2)
 
     @staticmethod
     def _entry_row(parent, label: str, default: str) -> tk.StringVar:
@@ -2784,6 +2893,19 @@ class RigTab(ttk.Frame):
                 mode_int = y1_cfg.get("motor_operation_mode", 0)
                 mode_str = "DYNAMIC" if mode_int == 1 else "QUIET"
                 self._motor_mode_var.set(mode_str)
+            for ax in ax_cfg:
+                if ax.get("axis") in self._axis_max_vars and ax.get("max_limit") is not None:
+                    self._axis_max_vars[ax["axis"]].set(float(ax["max_limit"]))
+
+            sources = {**DEFAULT_RIG["action_sources"], **(rig.get("action_sources") or {})}
+            for key, var in self._action_src_vars.items():
+                var.set(action_source_label(sources[key]))
+
+            ophys = rig.get("ophys_interface")
+            self._ophys_type_var.set(ophys.get("interface", "none") if ophys else "none")
+            for key, v in self._ophys_vars.items():
+                if ophys and key in ophys:
+                    v.set(float(ophys[key]))
 
             zmq = rig.get("networking", {}).get("zmq_publisher", {})
             self._zmq_conn_var.set(zmq.get("connection_string", "@tcp://localhost:5556"))
@@ -2892,6 +3014,23 @@ class RigTab(ttk.Frame):
         for ax in ax_cfg:
             if ax.get("axis") == 2:  # Y1 only
                 ax["motor_operation_mode"] = mode_int
+            elif ax.get("axis") in self._axis_max_vars:
+                ax["max_limit"] = float(self._axis_max_vars[ax["axis"]].get())
+
+        rig["action_sources"] = {
+            key: dict(ACTION_SOURCE_OPTIONS[var.get()])
+            for key, var in self._action_src_vars.items()
+        }
+
+        kind = self._ophys_type_var.get()
+        if kind == "none":
+            rig["ophys_interface"] = None
+        else:
+            ophys = {"interface": kind}
+            for key, (_, only) in self._ophys_rows.items():
+                if only is None or only == kind:
+                    ophys[key] = float(self._ophys_vars[key].get())
+            rig["ophys_interface"] = ophys
 
         zmq = rig.setdefault("networking", {}).setdefault("zmq_publisher", {})
         zmq["connection_string"] = self._zmq_conn_var.get()
