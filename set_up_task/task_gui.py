@@ -449,11 +449,41 @@ class ZmqSubscriberThread(threading.Thread):
 # Backup
 # ═══════════════════════════════════════════════════════════════════════════════
 
+# Auto-delete removes a local session only when nothing in it has changed for this
+# many days AND every file exists on the backup drive with the same size and mtime.
+# robocopy preserves mtimes (and stamps interrupted /Z copies with a 1980 date), so
+# the mtime check also rejects half-copied files; the slack covers coarse remote clocks.
+_AUTO_DELETE_MIN_AGE_DAYS = 7
+_MTIME_SLACK_S = 2
+
+
+def _backup_mismatch(src: Path, dst: Path) -> str | None:
+    """Return why *src* isn't fully mirrored at *dst*, or None if every file matches."""
+    if not dst.is_dir():
+        return "not on backup drive"
+    for f in src.rglob("*"):
+        if not f.is_file():
+            continue
+        rel = f.relative_to(src)
+        try:
+            local, remote = f.stat(), (dst / rel).stat()
+        except FileNotFoundError:
+            return f"missing on backup: {rel}"
+        except OSError as exc:
+            return f"cannot compare {rel}: {exc}"
+        if remote.st_size != local.st_size:
+            return f"size differs: {rel}"
+        if abs(remote.st_mtime - local.st_mtime) > _MTIME_SLACK_S:
+            return f"timestamp differs: {rel}"
+    return None
+
+
 class BackupDaemon(threading.Thread):
-    """Periodically rsyncs all session folders to the backup drive using robocopy."""
+    """Periodically rsyncs all session folders to the backup drive using robocopy,
+    optionally deleting old local sessions that are fully backed up."""
 
     def __init__(self, data_dir: Path, rig_name: str, backup_root: str,
-                 interval_s: int, log_cb, status_cb):
+                 interval_s: int, log_cb, status_cb, auto_delete: bool = False):
         super().__init__(daemon=True)
         self._data_dir    = Path(data_dir)
         self._rig_name    = rig_name
@@ -462,21 +492,22 @@ class BackupDaemon(threading.Thread):
         self._log_cb      = log_cb
         self._status_cb   = status_cb
         self._stop        = threading.Event()
+        self.auto_delete  = auto_delete   # toggled live from the UI thread
 
     def run(self):
         self._status_cb("Running")
         while not self._stop.is_set():
             self._sync_all()
+            if self.auto_delete and not self._stop.is_set():
+                self._delete_synced()
             ts   = datetime.datetime.now().strftime("%H:%M")
             mins = self._interval // 60
             self._status_cb(f"Last sync: {ts}  ·  next in {mins} min")
             self._stop.wait(self._interval)
         self._status_cb("Stopped")
 
-    def _sync_all(self):
-        if not self._data_dir.exists():
-            self._log_cb(f"[ERROR] Data directory not found: {self._data_dir}\n")
-            return
+    def _find_sessions(self) -> list[tuple[Path, str]]:
+        """(session folder, subject) for every non-test session with a behavior/ folder."""
         sessions = []
         for d in sorted(self._data_dir.iterdir()):
             if not d.is_dir():
@@ -489,13 +520,23 @@ class BackupDaemon(threading.Thread):
             if "test" in subject.lower():
                 continue
             sessions.append((d, subject))
+        return sessions
+
+    def _backup_dir(self, session_path: Path, subject: str) -> Path:
+        return self._backup_root / self._rig_name / subject / session_path.name
+
+    def _sync_all(self):
+        if not self._data_dir.exists():
+            self._log_cb(f"[ERROR] Data directory not found: {self._data_dir}\n")
+            return
+        sessions = self._find_sessions()
 
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         self._log_cb(f"\n[{ts}] Syncing {len(sessions)} session(s)\n")
         for session_path, subject in sessions:
             if self._stop.is_set():
                 break
-            dst = self._backup_root / self._rig_name / subject / session_path.name
+            dst = self._backup_dir(session_path, subject)
             self._log_cb(f"  {session_path.name}\n    → {dst}\n")
             try:
                 dst.mkdir(parents=True, exist_ok=True)
@@ -513,6 +554,46 @@ class BackupDaemon(threading.Thread):
             except Exception as exc:
                 self._log_cb(f"    ✗ {exc}\n")
 
+    def _delete_synced(self):
+        """Delete local sessions that are old enough and fully mirrored on the backup drive."""
+        if not self._data_dir.exists():
+            return
+        cutoff = time.time() - _AUTO_DELETE_MIN_AGE_DAYS * 86400
+        old = []
+        for session_path, subject in self._find_sessions():
+            try:
+                newest = max(p.stat().st_mtime
+                             for p in [session_path, *session_path.rglob("*")])
+            except OSError:
+                continue
+            if newest < cutoff:
+                old.append((session_path, subject))
+        if not old:
+            return
+
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        self._log_cb(f"\n[{ts}] Auto-delete: checking {len(old)} session(s) "
+                     f"older than {_AUTO_DELETE_MIN_AGE_DAYS} days\n")
+        n_deleted, freed = 0, 0
+        for session_path, subject in old:
+            if self._stop.is_set() or not self.auto_delete:
+                break
+            self._log_cb(f"  {session_path.name}\n")
+            try:
+                problem = _backup_mismatch(session_path, self._backup_dir(session_path, subject))
+                if problem:
+                    self._log_cb(f"    – kept: {problem}\n")
+                    continue
+                size = sum(f.stat().st_size for f in session_path.rglob("*") if f.is_file())
+                shutil.rmtree(session_path)
+                n_deleted += 1
+                freed += size
+                self._log_cb(f"    ✓ deleted ({size / 1e9:.1f} GB)\n")
+            except Exception as exc:
+                self._log_cb(f"    ✗ {exc}\n")
+        if n_deleted:
+            self._log_cb(f"  Deleted {n_deleted} session(s), freed {freed / 1e9:.1f} GB\n")
+
     def stop(self):
         self._stop.set()
 
@@ -526,6 +607,7 @@ class BackupTab(ttk.Frame):
         self._queue: queue.Queue = queue.Queue()
         self._auto_var = tk.BooleanVar(value=False)
         self._interval_var = tk.IntVar(value=5)
+        self._delete_var = tk.BooleanVar(value=True)
         self._build_ui()
         self._poll()
 
@@ -568,6 +650,13 @@ class BackupTab(ttk.Frame):
         ttk.Spinbox(ctrl, from_=1, to=120, increment=1,
                     textvariable=self._interval_var, width=5).pack(side="left", padx=(4, 12))
 
+        # Deletion piggybacks on the backup loop, so it's only editable while that runs.
+        self._delete_chk = ttk.Checkbutton(
+            ctrl, text=f"Delete synced sessions older than {_AUTO_DELETE_MIN_AGE_DAYS} days",
+            variable=self._delete_var, command=self._on_delete_toggle, state="disabled",
+        )
+        self._delete_chk.pack(side="left", padx=(0, 12))
+
         self._status_var = tk.StringVar(value="Idle")
         ttk.Label(ctrl, textvariable=self._status_var, foreground="gray",
                   font=("TkDefaultFont", 8)).pack(side="left", padx=(4, 0))
@@ -586,8 +675,16 @@ class BackupTab(ttk.Frame):
     def _on_auto_toggle(self):
         if self._auto_var.get():
             self._start()
+            self._delete_chk.state(["!disabled"])
         else:
             self._stop()
+            self._delete_chk.state(["disabled"])
+
+    def _on_delete_toggle(self):
+        if self._daemon:
+            self._daemon.auto_delete = self._delete_var.get()
+            state = "on" if self._delete_var.get() else "off"
+            self._queue.put(("log", f"\nAuto-delete {state} (applies after the next sync)\n"))
 
     def _start(self):
         if self._daemon and self._daemon.is_alive():
@@ -598,6 +695,7 @@ class BackupTab(ttk.Frame):
             data_dir, rig_name, backup_root, interval_s,
             log_cb=lambda msg: self._queue.put(("log", msg)),
             status_cb=lambda s: self._queue.put(("status", s)),
+            auto_delete=self._delete_var.get(),
         )
         self._daemon.start()
 
