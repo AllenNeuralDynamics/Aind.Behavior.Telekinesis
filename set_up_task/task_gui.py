@@ -146,6 +146,7 @@ DEFAULT_PARAMS: dict = {
     "trial_number":          100,
     "lut_offset":    -0.05,
     "lut_scale":      2.5,
+    "lut_max_pullback": None,   # None = uncapped; float = max retract speed (mm/s)
     "lat_range_min": -2000.0,
     "lat_range_max":  2000.0,
     "ap_range_min":  -2000.0,
@@ -282,10 +283,9 @@ def step_2d(x_lat, x_ap, peak, trough, center_lat, center_ap, width_lat, width_a
     return np.where(inside, peak, trough).astype(float)
 
 
-def compute_lut_matrix(params: dict, bin_num: int = 100):
-    lat_vec = np.linspace(params.get("lat_range_min", -2000), params.get("lat_range_max", 2000), bin_num)
-    ap_vec  = np.linspace(params.get("ap_range_min",  -2000), params.get("ap_range_max",  2000), bin_num)
-    matrix  = np.zeros((bin_num, bin_num))
+def lut_values(params: dict, lat_vec, ap_vec):
+    """Sum of gaussians + steps + offset as matrix[row = AP, col = Lat], before scale."""
+    matrix = np.zeros((len(ap_vec), len(lat_vec)))
     for g in params.get("lut_gaussians", []):
         try:
             matrix += gaussian_2d(
@@ -306,8 +306,54 @@ def compute_lut_matrix(params: dict, bin_num: int = 100):
             )
         except Exception:
             pass
-    matrix += params.get("lut_offset", 0.0)
-    return matrix, lat_vec, ap_vec
+    return matrix + params.get("lut_offset", 0.0)
+
+
+def compute_lut_matrix(params: dict, bin_num: int = 100):
+    lat_vec = np.linspace(params.get("lat_range_min", -2000), params.get("lat_range_max", 2000), bin_num)
+    ap_vec  = np.linspace(params.get("ap_range_min",  -2000), params.get("ap_range_max",  2000), bin_num)
+    return lut_values(params, lat_vec, ap_vec), lat_vec, ap_vec
+
+
+def apply_pullback_cap(display, params: dict):
+    """Clip negative speeds (spout retracting) to −lut_max_pullback mm/s; None = uncapped.
+
+    Only values below zero change, so forward speeds, the zero-speed line (dead
+    zone), the LUT maximum (reward threshold) and the quiescence pixel scale are
+    unaffected. Speed mode only — instantaneous mode has no negative values.
+    """
+    cap = params.get("lut_max_pullback")
+    if cap is None or params.get("instantaneous_mode"):
+        return display
+    return np.maximum(display, -abs(cap))
+
+
+def lut_speed_at(params: dict, lat: float = 0.0, ap: float = 0.0) -> float:
+    """Spout speed (mm/s) for a given force; (0, 0) is the mouse at rest.
+
+    Forces outside the input range are clamped, as Bonsai does when sampling the LUT.
+    """
+    lat = np.clip(lat, params.get("lat_range_min", -2000), params.get("lat_range_max", 2000))
+    ap  = np.clip(ap,  params.get("ap_range_min",  -2000), params.get("ap_range_max",  2000))
+    v = lut_values(params, np.array([lat]), np.array([ap]))[0, 0] * params.get("lut_scale", 1.0)
+    return float(apply_pullback_cap(v, params))
+
+
+_AXIS_NAMES = {1: "x", 2: "y1", 3: "y2", 4: "z"}
+_MICROSTEPS = {0: 8, 1: 16, 2: 32, 3: 64}   # MicrostepResolution enum → microsteps per full step
+
+
+def spout_max_speed(rig_json: dict) -> "float | None":
+    """Top spout speed (mm/s) the manipulator is configured for: one microstep per step_interval."""
+    try:
+        manip = rig_json["manipulator"]
+        cal   = manip["calibration"]
+        axis  = int(manip.get("spout_axis", 2))
+        ax    = next(a for a in cal["axis_configuration"] if a.get("axis") == axis)
+        mm_per_microstep = cal["full_step_to_mm"][_AXIS_NAMES[axis]] / _MICROSTEPS[int(ax.get("microstep_resolution", 0))]
+        return mm_per_microstep / (ax.get("step_interval", 100) * 1e-6)
+    except Exception:
+        return None
 
 
 def save_lut_image(params: dict, path: Path) -> tuple:
@@ -324,7 +370,7 @@ def save_lut_image(params: dict, path: Path) -> tuple:
     and a value of exactly 0 would be indistinguishable from an unset pixel.
     """
     matrix, _, _ = compute_lut_matrix(params)
-    display = matrix * params.get("lut_scale", 1.0)
+    display = apply_pullback_cap(matrix * params.get("lut_scale", 1.0), params)
     if params.get("instantaneous_mode"):
         display = np.clip(display, _POS_MIN, 1.0)
     tiff_max = float(display.max())
@@ -840,6 +886,7 @@ class ConfigTab(ttk.Frame):
         self._lut_lat_unit: str = "au"
         self._lut_ap_unit:  str = "au"
         self._lut_value_label: str = "value"
+        self._lut_travel: float = 0.0
         self._build_ui()
         self._refresh_mouse_list()
 
@@ -925,6 +972,9 @@ class ConfigTab(ttk.Frame):
         ]:
             var = self._add_spinrow(pg, label, default, lo, hi, step)
             var.trace_add("write", self._on_task_param_changed)
+            if key in ("far_position", "close_position"):
+                # Travel distance feeds the LUT speed guide
+                var.trace_add("write", lambda *_: self._schedule_lut_update())
             self._param_vars[key] = var
 
         # is_operant
@@ -1100,6 +1150,31 @@ class ConfigTab(ttk.Frame):
         self._lut_offset_var.trace_add("write", lambda *_: self._schedule_lut_update())
         self._lut_scale_var.trace_add("write",  lambda *_: self._schedule_lut_update())
 
+        pb_row = ttk.Frame(lg)
+        pb_row.pack(fill="x", pady=1, padx=4)
+        self._pullback_en_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(pb_row, text="Max pull-back:", variable=self._pullback_en_var,
+                        command=self._on_pullback_toggled).pack(side="left")
+        self._pullback_var  = tk.DoubleVar(value=0.5)
+        self._pullback_spin = ttk.Spinbox(pb_row, from_=0, to=100, increment=0.1,
+                                          textvariable=self._pullback_var, width=9, format="%.2f",
+                                          state="disabled")
+        self._pullback_spin.pack(side="left", padx=(4, 0))
+        self._pullback_var.trace_add("write", lambda *_: self._schedule_lut_update())
+        ttk.Label(lg, text="Fastest the spout may retract (mm/s) when the mouse relaxes "
+                           "or pushes the wrong way. 0 = never retracts. Unticked = no limit.",
+                  foreground="gray", font=("TkDefaultFont", 7), wraplength=195,
+                  justify="left").pack(fill="x", padx=6, pady=(0, 2))
+
+        # Plain-language reading of the speed map (filled in by _update_speed_guide)
+        self._speed_guide_var = tk.StringVar()
+        ttk.Label(lg, textvariable=self._speed_guide_var, foreground="gray",
+                  font=("TkDefaultFont", 7), wraplength=195, justify="left").pack(fill="x", padx=6)
+        self._speed_warn_var = tk.StringVar()
+        ttk.Label(lg, textvariable=self._speed_warn_var, foreground="#d32f2f",
+                  font=("TkDefaultFont", 7, "bold"), wraplength=195,
+                  justify="left").pack(fill="x", padx=6, pady=(0, 2))
+
         rg = ttk.LabelFrame(col1, text="Force Input Range")
         rg.pack(fill="x")
         self._lat_min_var = self._add_spinrow(rg, "Lat min:", -2000, -9999, 9999, 100)
@@ -1252,6 +1327,7 @@ class ConfigTab(ttk.Frame):
             for k in self._BLOCK_KEYS:
                 if k in self._blocks[0]:
                     self._params[k] = deepcopy(self._blocks[0][k])
+            self._params["lut_max_pullback"] = self._blocks[0].get("lut_max_pullback")
             self._refresh_block_selector()
         else:
             # Old format: merge LUT keys into current block only
@@ -1264,7 +1340,7 @@ class ConfigTab(ttk.Frame):
         "action_duration", "lick_response_time", "inter_trial_interval",
         "quiescence_duration", "quiescence_threshold",
         "is_operant", "instantaneous_mode", "motor_feedback",
-        "lut_offset", "lut_scale",
+        "lut_offset", "lut_scale", "lut_max_pullback",
         "lat_range_min", "lat_range_max", "ap_range_min", "ap_range_max",
         "lut_gaussians", "lut_steps",
     }
@@ -1278,7 +1354,7 @@ class ConfigTab(ttk.Frame):
         "inter_trial_interval", "reward_size", "reward_delay", "far_position", "close_position",
         "quiescence_duration", "quiescence_threshold",
         "is_operant", "instantaneous_mode", "motor_feedback",
-        "lut_offset", "lut_scale",
+        "lut_offset", "lut_scale", "lut_max_pullback",
         "lat_range_min", "lat_range_max", "ap_range_min", "ap_range_max",
         "lut_gaussians", "lut_steps",
     }
@@ -1300,6 +1376,8 @@ class ConfigTab(ttk.Frame):
         for k in self._BLOCK_KEYS:
             if k in self._blocks[idx]:
                 self._params[k] = deepcopy(self._blocks[idx][k])
+        # Blocks saved before the pull-back cap existed are uncapped, not "keep previous block's cap"
+        self._params["lut_max_pullback"] = self._blocks[idx].get("lut_max_pullback")
         self._current_block = idx
         self._apply_params_to_ui()
 
@@ -1518,6 +1596,10 @@ class ConfigTab(ttk.Frame):
             self._lat_max_var.set(self._params.get("lat_range_max",  2000))
             self._ap_min_var.set(self._params.get("ap_range_min",  -2000))
             self._ap_max_var.set(self._params.get("ap_range_max",   2000))
+            pullback = self._params.get("lut_max_pullback")
+            self._pullback_en_var.set(pullback is not None)
+            self._pullback_var.set(pullback if pullback is not None else 0.5)
+            self._pullback_spin.config(state="normal" if pullback is not None else "disabled")
             gamma_val = self._params.get("camera_gamma")
             enabled   = gamma_val is not None
             self._gamma_en_var.set(enabled)
@@ -1560,6 +1642,18 @@ class ConfigTab(ttk.Frame):
             self._params[key] = val
             if key in self._BLOCK_KEYS and self._blocks:
                 self._blocks[self._current_block][key] = val
+
+    def _get_pullback_cap(self) -> "float | None":
+        if not self._pullback_en_var.get():
+            return None
+        try:
+            return abs(float(self._pullback_var.get()))
+        except Exception:
+            return None
+
+    def _on_pullback_toggled(self):
+        self._pullback_spin.config(state="normal" if self._pullback_en_var.get() else "disabled")
+        self._schedule_lut_update()
 
     def _on_gamma_toggled(self, cam: int = 1):
         if cam == 1:
@@ -1771,8 +1865,11 @@ class ConfigTab(ttk.Frame):
             lat_unit = getattr(self, "_lut_lat_unit", "au")
             ap_unit = getattr(self, "_lut_ap_unit", "au")
             value_label = getattr(self, "_lut_value_label", "value")
+            travel_txt = ""
+            if value_label.startswith("speed") and val > 0 and self._lut_travel > 0:
+                travel_txt = f"   ({self._lut_travel:.3g} mm in {self._lut_travel / val:.2g} s)"
             self._lut_hover_var.set(
-                f"lateral={x:.3g} {lat_unit}   AP={y:.3g} {ap_unit}   {value_label}={val:.4g}"
+                f"lateral={x:.3g} {lat_unit}   AP={y:.3g} {ap_unit}   {value_label}={val:.4g}{travel_txt}"
             )
         except Exception:
             self._lut_hover_var.set("")
@@ -1790,6 +1887,7 @@ class ConfigTab(ttk.Frame):
                     blk[key] = getattr(self, attr).get()
                 except Exception:
                     pass
+            blk["lut_max_pullback"] = self._get_pullback_cap()
         if hasattr(self, "_lut_update_job"):
             self.after_cancel(self._lut_update_job)
         self._lut_update_job = self.after(80, self._update_lut_preview)
@@ -1855,10 +1953,13 @@ class ConfigTab(ttk.Frame):
                     f"{n_g}G + {n_s}S{warn}",
                     fontsize=8,
                 )
+                self._speed_guide_var.set("Instantaneous mode: the map is a spout position, not a speed.")
+                self._speed_warn_var.set("")
             else:
                 n_g = len(p.get("lut_gaussians", []))
                 n_s = len(p.get("lut_steps", []))
-                display = matrix * p.get("lut_scale", 1.0)
+                display = apply_pullback_cap(matrix * p.get("lut_scale", 1.0), p)
+                self._update_speed_guide(p, display)
                 self._lut_im.set_cmap("viridis")
                 self._lut_im.set_data(display)
                 self._lut_im.set_extent([lat_disp[0], lat_disp[-1], ap_disp[-1], ap_disp[0]])
@@ -1914,6 +2015,41 @@ class ConfigTab(ttk.Frame):
         except Exception:
             pass
 
+    def _update_speed_guide(self, p: dict, display) -> None:
+        """Describe the speed map in plain terms: what counts as slow/fast for this
+        travel distance and motor, and what the map does at rest and at full push."""
+        travel = float(p.get("close_position") or 0.0) - float(p.get("far_position") or 0.0)
+        self._lut_travel = travel
+        try:
+            with open(LOCAL_DIR / "AindBehaviorTelekinesisRig.json", encoding="utf-8") as f:
+                motor_max = spout_max_speed(json.load(f))
+        except Exception:
+            motor_max = None
+        rest = lut_speed_at(p)
+        top  = float(display.max())
+
+        lines = []
+        if travel > 0:
+            lines.append(f"Speed guide for {travel:.1f} mm travel:")
+            lines.append(f"  slow < {travel / 5:.1f} mm/s (over 5 s)")
+            lines.append(f"  fast > {travel:.1f} mm/s (under 1 s)")
+            if motor_max:
+                lines.append(f"  motor max ≈ {motor_max:.0f} mm/s")
+            push_txt = f"{top:.1f} mm/s ({travel / top:.1f} s)" if top > 0 else "never moves forward"
+            lines.append(f"Full push: {push_txt}")
+        rest_txt = "retracts" if rest < 0 else ("holds still" if rest == 0 else "moves forward")
+        lines.append(f"At rest: {rest:+.2f} mm/s ({rest_txt})")
+        self._speed_guide_var.set("\n".join(lines))
+
+        warnings = []
+        if rest > 0:
+            warnings.append("⚠ Spout moves toward the mouse on its own: lower the offset "
+                            "until the rest speed is negative.")
+        if motor_max and top > motor_max:
+            warnings.append(f"⚠ Full push ({top:.1f} mm/s) is faster than the motor ({motor_max:.0f} mm/s): "
+                            "the spout lags and reward can come before it arrives.")
+        self._speed_warn_var.set("\n".join(warnings))
+
     # ── Config generation ──────────────────────────────────────────────────────
 
     def _build_current_params(self) -> dict:
@@ -1935,6 +2071,7 @@ class ConfigTab(ttk.Frame):
                 p[key] = getattr(self, attr).get()
             except Exception:
                 pass
+        p["lut_max_pullback"] = self._get_pullback_cap()
         p["camera_gamma"]  = self._gamma_var.get()  if self._gamma_en_var.get()  else None
         p["camera2_gamma"] = self._gamma2_var.get() if self._gamma2_en_var.get() else None
         p["is_operant"]           = self._is_operant_var.get()
@@ -1982,6 +2119,7 @@ class ConfigTab(ttk.Frame):
         ("motor_feedback",       "Motor feedback"),
         ("lut_offset",           "LUT offset"),
         ("lut_scale",            "LUT scale"),
+        ("lut_max_pullback",     "Max pull-back (mm/s)"),
         ("lat_range_min",        "Lat min"),
         ("lat_range_max",        "Lat max"),
         ("ap_range_min",         "AP min"),
@@ -2004,7 +2142,7 @@ class ConfigTab(ttk.Frame):
         for block in blocks:
             bp = {**p, **block}
             matrix, lat_vec, ap_vec = compute_lut_matrix(bp)
-            display = matrix * bp.get("lut_scale", 1.0)
+            display = apply_pullback_cap(matrix * bp.get("lut_scale", 1.0), bp)
             if cal and "lat" in cal:
                 lv, lg = cal["lat"]
                 ix = np.argsort(lv)
