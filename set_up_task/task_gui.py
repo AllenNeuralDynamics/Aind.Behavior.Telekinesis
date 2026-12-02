@@ -29,15 +29,24 @@ from pathlib import Path
 import matplotlib
 matplotlib.use("TkAgg")
 import copy
+import matplotlib.colors as mcolors
 import matplotlib.ticker as ticker
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from PIL import Image
 
-# Colormap for instantaneous mode: viridis for [0,1], vivid red above threshold
-_POS_CMAP = copy.copy(matplotlib.colormaps["viridis"])
-_POS_CMAP.set_over("#d32f2f")
+# Position-control LUT must never be 0 or negative — it's sampled directly as a
+# lickport position, and 0/negative would sit at or past "close" in a way that's
+# indistinguishable from an unset/invalid pixel. Values are clipped to (0, 1].
+_POS_MIN = 1e-3
+
+# Colormap for instantaneous (position) mode: viridis across (0, 1], with the very
+# top of the range (value == 1, "close position / rewarded") always shown in red,
+# so the reward position is easy to spot on the LUT image regardless of scale.
+_pos_colors = matplotlib.colormaps["viridis"](np.linspace(0, 1, 256))
+_pos_colors[-1] = mcolors.to_rgba("#d32f2f")
+_POS_CMAP = mcolors.ListedColormap(_pos_colors)
 
 import tkinter as tk
 from tkinter import messagebox, scrolledtext, simpledialog, ttk
@@ -116,6 +125,7 @@ DEFAULT_PARAMS: dict = {
     "lick_response_time":    4.0,
     "inter_trial_interval":  2.0,
     "reward_size":           1.0,
+    "reward_delay":          0.1,
     "far_position":          5.0,
     "close_position":        14.5,
     "mouse_motor_hard_limit": 15.0,
@@ -136,6 +146,7 @@ DEFAULT_PARAMS: dict = {
     "trial_number":          100,
     "lut_offset":    -0.05,
     "lut_scale":      2.5,
+    "lut_max_pullback": None,   # None = uncapped; float = max retract speed (mm/s)
     "lat_range_min": -2000.0,
     "lat_range_max":  2000.0,
     "ap_range_min":  -2000.0,
@@ -145,12 +156,12 @@ DEFAULT_PARAMS: dict = {
     "x_position":       0.0,
     "z_position":       0.0,
     # Camera parameters — per mouse
-    "camera_exposure":  10000,
+    "camera_exposure":  8000,
     "camera_gain":      18.0,
-    "camera_gamma":     None,   # None = disabled; float = enabled
-    "camera2_exposure": 10000,
+    "camera_gamma":     0.5,    # None = disabled; float = enabled
+    "camera2_exposure": 8000,
     "camera2_gain":     18.0,
-    "camera2_gamma":    None,
+    "camera2_gamma":    0.5,
 }
 
 # ── Default rig settings (global, not per-mouse) ──────────────────────────────
@@ -163,12 +174,164 @@ DEFAULT_RIG: dict = {
     "port_clock":       "COM9",
     "port_manipulator": "COM10",
     "motor_mode":       "QUIET",   # "QUIET" or "DYNAMIC"
+    "camera_name":      "SideCamera",
     "camera_serial":    "25312141",
-    "camera_frame_rate": 80,
+    "camera2_enabled":  True,
+    "camera2_name":     "FrontCamera",
+    "camera2_serial":   "25380286",
+    "camera_frame_rate": 100,
+    # Load-cell offset/calibration channels (Behavior_0 uses only ch 0, inverted)
+    "lc_channels": [{"channel": 0, "offset": 0, "baseline": 0.0, "slope": -1.0}],
+    "x_max_limit":      21.0,
+    "z_max_limit":      21.0,
+    # Input channel feeding each task action (LUT axis). Which physical direction
+    # each channel measures will come from the load-cell calibration.
+    "action_sources": {
+        "action0": {"source": "LoadCell", "channel": 1},
+        "action1": {"source": "LoadCell", "channel": 0},
+    },
+    "ophys_interface":  None,   # None, or {"interface": "bergamo"|"slap2p", "delay_trial": ..., ...}
     "zmq_connection":   "@tcp://localhost:5556",
     "zmq_topic":        "Telekinesis",
     "data_directory":   "C:\\Data",
 }
+
+
+def build_default_rig_json() -> dict:
+    """Build a fresh rig JSON dict from the pydantic models, mirroring
+    mock_rig() in set_up_isometric_task.py. Used when no rig JSON exists yet."""
+    import os
+    from aind_behavior_services.rig import cameras, harp
+    from aind_behavior_services.rig.aind_manipulator import (
+        AindManipulatorCalibration,
+        Axis,
+        AxisConfiguration,
+        ManipulatorPosition,
+        MotorOperationMode,
+    )
+    from aind_behavior_services.rig.water_valve import Measurement, calibrate_water_valves
+    import aind_behavior_services.rig.load_cells as lcc
+    from aind_behavior_telekinesis.rig import (
+        AindBehaviorTelekinesisRig,
+        AindManipulatorDevice,
+        Networking,
+        RigCalibration,
+        ZmqConnection,
+    )
+
+    manipulator_calibration = AindManipulatorCalibration(
+        full_step_to_mm=ManipulatorPosition(x=0.010, y1=0.020, y2=0.020, z=0.010),
+        axis_configuration=[
+            AxisConfiguration(
+                axis=Axis.Y1, min_limit=-1,
+                max_limit=DEFAULT_PARAMS.get("mouse_motor_hard_limit", 15.0),
+                motor_operation_mode=MotorOperationMode[DEFAULT_RIG["motor_mode"]],
+            ),
+            AxisConfiguration(axis=Axis.X, min_limit=-1, max_limit=DEFAULT_RIG["x_max_limit"]),
+            AxisConfiguration(axis=Axis.Z, min_limit=-1, max_limit=DEFAULT_RIG["z_max_limit"]),
+        ],
+        homing_order=[Axis.Y1, Axis.X, Axis.Z],
+        initial_position=ManipulatorPosition(y1=0, y2=0, x=0, z=0),
+    )
+
+    measurements = [
+        Measurement(valve_open_interval=1, valve_open_time=1, water_weight=[1, 1], repeat_count=200),
+        Measurement(valve_open_interval=2, valve_open_time=2, water_weight=[2, 2], repeat_count=200),
+    ]
+    water_valve_calibration = calibrate_water_valves(measurements)
+
+    cams = {
+        DEFAULT_RIG["camera_name"]: cameras.SpinnakerCamera(
+            serial_number=DEFAULT_RIG["camera_serial"],
+            binning=2,
+            exposure=DEFAULT_PARAMS["camera_exposure"],
+            gain=DEFAULT_PARAMS["camera_gain"],
+            gamma=DEFAULT_PARAMS["camera_gamma"],
+            video_writer=cameras.VideoWriterFfmpeg(),
+            adc_bit_depth=None,
+        )
+    }
+    if DEFAULT_RIG["camera2_enabled"]:
+        cams[DEFAULT_RIG["camera2_name"]] = cameras.SpinnakerCamera(
+            serial_number=DEFAULT_RIG["camera2_serial"],
+            binning=2,
+            exposure=DEFAULT_PARAMS["camera2_exposure"],
+            gain=DEFAULT_PARAMS["camera2_gain"],
+            gamma=DEFAULT_PARAMS["camera2_gamma"],
+            video_writer=cameras.VideoWriterFfmpeg(),
+            adc_bit_depth=None,
+        )
+
+    rig = AindBehaviorTelekinesisRig(
+        rig_name=DEFAULT_RIG["rig_name"],
+        computer_name=os.getenv("COMPUTERNAME", "UnknownComputer"),
+        data_directory=DEFAULT_RIG["data_directory"],
+        triggered_camera_controller=cameras.CameraController[cameras.SpinnakerCamera](
+            frame_rate=DEFAULT_RIG["camera_frame_rate"],
+            cameras=cams,
+        ),
+        harp_load_cells=lcc.LoadCells(
+            port_name=DEFAULT_RIG["port_load_cells"],
+            calibration=lcc.LoadCellsCalibration(
+                channels=[lcc.LoadCellChannelCalibration(**ch) for ch in DEFAULT_RIG["lc_channels"]]
+            ),
+        ),
+        harp_behavior=harp.HarpBehavior(port_name=DEFAULT_RIG["port_behavior"]),
+        harp_lickometer=harp.HarpLicketySplit(port_name=DEFAULT_RIG["port_lickometer"]),
+        harp_clock_generator=harp.HarpWhiteRabbit(port_name=DEFAULT_RIG["port_clock"]),
+        harp_analog_input=None,
+        manipulator=AindManipulatorDevice(
+            port_name=DEFAULT_RIG["port_manipulator"],
+            calibration=manipulator_calibration,
+            spout_axis=Axis.Y1,
+        ),
+        calibration=RigCalibration(water_valve=water_valve_calibration),
+        networking=Networking(
+            zmq_publisher=ZmqConnection(
+                connection_string=DEFAULT_RIG["zmq_connection"],
+                topic=DEFAULT_RIG["zmq_topic"],
+            )
+        ),
+        ophys_interface=DEFAULT_RIG["ophys_interface"],
+    )
+    rig_json = json.loads(rig.model_dump_json())
+    rig_json["backup_root"] = DEFAULT_RIG["backup_root"]
+    rig_json["action_sources"] = deepcopy(DEFAULT_RIG["action_sources"])
+    return rig_json
+
+
+# Selectable action-source channels: dropdown label → {source, channel}.
+# Ranges follow task_logic: LoadCellChannel 0–7, behavior analog input 0–1.
+ACTION_SOURCE_OPTIONS: dict = {
+    **{f"Load cell {ch}": {"source": "LoadCell", "channel": ch} for ch in range(8)},
+    **{f"Analog input {ch}": {"source": "BehaviorAnalogInput", "channel": ch} for ch in range(2)},
+}
+
+
+def action_source_label(spec: dict) -> str:
+    for label, opt in ACTION_SOURCE_OPTIONS.items():
+        if opt["source"] == spec.get("source") and opt["channel"] == int(spec.get("channel", -1)):
+            return label
+    raise ValueError(f"Unknown action source {spec}")
+
+
+def load_action_sources() -> dict:
+    """Read the action0/action1 source mapping from the rig JSON (custom
+    'action_sources' key), falling back to DEFAULT_RIG."""
+    sources = deepcopy(DEFAULT_RIG["action_sources"])
+    try:
+        with open(LOCAL_DIR / "AindBehaviorTelekinesisRig.json", encoding="utf-8") as f:
+            sources.update(json.load(f).get("action_sources") or {})
+    except Exception:
+        pass
+    return sources
+
+
+def make_action_source(spec: dict):
+    import aind_behavior_telekinesis.task_logic as tl
+    if spec.get("source") == "BehaviorAnalogInput":
+        return tl.BehaviorAnalogInputActionSource(channel=int(spec.get("channel", 0)))
+    return tl.LoadCellActionSource(channel=int(spec.get("channel", 0)))
 
 # ── LUT helpers ────────────────────────────────────────────────────────────────
 
@@ -188,10 +351,9 @@ def step_2d(x_lat, x_ap, peak, trough, center_lat, center_ap, width_lat, width_a
     return np.where(inside, peak, trough).astype(float)
 
 
-def compute_lut_matrix(params: dict, bin_num: int = 100):
-    lat_vec = np.linspace(params.get("lat_range_min", -2000), params.get("lat_range_max", 2000), bin_num)
-    ap_vec  = np.linspace(params.get("ap_range_min",  -2000), params.get("ap_range_max",  2000), bin_num)
-    matrix  = np.zeros((bin_num, bin_num))
+def lut_values(params: dict, lat_vec, ap_vec):
+    """Sum of gaussians + steps + offset as matrix[row = AP, col = Lat], before scale."""
+    matrix = np.zeros((len(ap_vec), len(lat_vec)))
     for g in params.get("lut_gaussians", []):
         try:
             matrix += gaussian_2d(
@@ -212,8 +374,54 @@ def compute_lut_matrix(params: dict, bin_num: int = 100):
             )
         except Exception:
             pass
-    matrix += params.get("lut_offset", 0.0)
-    return matrix, lat_vec, ap_vec
+    return matrix + params.get("lut_offset", 0.0)
+
+
+def compute_lut_matrix(params: dict, bin_num: int = 100):
+    lat_vec = np.linspace(params.get("lat_range_min", -2000), params.get("lat_range_max", 2000), bin_num)
+    ap_vec  = np.linspace(params.get("ap_range_min",  -2000), params.get("ap_range_max",  2000), bin_num)
+    return lut_values(params, lat_vec, ap_vec), lat_vec, ap_vec
+
+
+def apply_pullback_cap(display, params: dict):
+    """Clip negative speeds (spout retracting) to −lut_max_pullback mm/s; None = uncapped.
+
+    Only values below zero change, so forward speeds, the zero-speed line (dead
+    zone), the LUT maximum (reward threshold) and the quiescence pixel scale are
+    unaffected. Speed mode only — instantaneous mode has no negative values.
+    """
+    cap = params.get("lut_max_pullback")
+    if cap is None or params.get("instantaneous_mode"):
+        return display
+    return np.maximum(display, -abs(cap))
+
+
+def lut_speed_at(params: dict, lat: float = 0.0, ap: float = 0.0) -> float:
+    """Spout speed (mm/s) for a given force; (0, 0) is the mouse at rest.
+
+    Forces outside the input range are clamped, as Bonsai does when sampling the LUT.
+    """
+    lat = np.clip(lat, params.get("lat_range_min", -2000), params.get("lat_range_max", 2000))
+    ap  = np.clip(ap,  params.get("ap_range_min",  -2000), params.get("ap_range_max",  2000))
+    v = lut_values(params, np.array([lat]), np.array([ap]))[0, 0] * params.get("lut_scale", 1.0)
+    return float(apply_pullback_cap(v, params))
+
+
+_AXIS_NAMES = {1: "x", 2: "y1", 3: "y2", 4: "z"}
+_MICROSTEPS = {0: 8, 1: 16, 2: 32, 3: 64}   # MicrostepResolution enum → microsteps per full step
+
+
+def spout_max_speed(rig_json: dict) -> "float | None":
+    """Top spout speed (mm/s) the manipulator is configured for: one microstep per step_interval."""
+    try:
+        manip = rig_json["manipulator"]
+        cal   = manip["calibration"]
+        axis  = int(manip.get("spout_axis", 2))
+        ax    = next(a for a in cal["axis_configuration"] if a.get("axis") == axis)
+        mm_per_microstep = cal["full_step_to_mm"][_AXIS_NAMES[axis]] / _MICROSTEPS[int(ax.get("microstep_resolution", 0))]
+        return mm_per_microstep / (ax.get("step_interval", 100) * 1e-6)
+    except Exception:
+        return None
 
 
 def save_lut_image(params: dict, path: Path) -> tuple:
@@ -222,9 +430,17 @@ def save_lut_image(params: dict, path: Path) -> tuple:
     The display matrix (matrix * lut_scale) is normalised so its minimum maps to 0
     and its maximum maps to 512.  converter_lut_input=[0, 512] in Bonsai matches
     this range directly — no offset/scale encoding needed (offset=0, scale=1).
+
+    In instantaneous (position) mode the LUT is sampled directly as a position in
+    (0, 1] (see _generate_task_logic), so values are clipped to [_POS_MIN, 1] here
+    before normalisation — otherwise a gaussian that overshoots that range would
+    shift what pixel 512 corresponds to and silently break the reward threshold,
+    and a value of exactly 0 would be indistinguishable from an unset pixel.
     """
     matrix, _, _ = compute_lut_matrix(params)
-    display = matrix * params.get("lut_scale", 1.0)
+    display = apply_pullback_cap(matrix * params.get("lut_scale", 1.0), params)
+    if params.get("instantaneous_mode"):
+        display = np.clip(display, _POS_MIN, 1.0)
     tiff_max = float(display.max())
     if tiff_max > 0:
         float32 = (display / tiff_max * 512).astype(np.float32)
@@ -431,11 +647,41 @@ class ZmqSubscriberThread(threading.Thread):
 # Backup
 # ═══════════════════════════════════════════════════════════════════════════════
 
+# Auto-delete removes a local session only when nothing in it has changed for this
+# many days AND every file exists on the backup drive with the same size and mtime.
+# robocopy preserves mtimes (and stamps interrupted /Z copies with a 1980 date), so
+# the mtime check also rejects half-copied files; the slack covers coarse remote clocks.
+_AUTO_DELETE_MIN_AGE_DAYS = 7
+_MTIME_SLACK_S = 2
+
+
+def _backup_mismatch(src: Path, dst: Path) -> str | None:
+    """Return why *src* isn't fully mirrored at *dst*, or None if every file matches."""
+    if not dst.is_dir():
+        return "not on backup drive"
+    for f in src.rglob("*"):
+        if not f.is_file():
+            continue
+        rel = f.relative_to(src)
+        try:
+            local, remote = f.stat(), (dst / rel).stat()
+        except FileNotFoundError:
+            return f"missing on backup: {rel}"
+        except OSError as exc:
+            return f"cannot compare {rel}: {exc}"
+        if remote.st_size != local.st_size:
+            return f"size differs: {rel}"
+        if abs(remote.st_mtime - local.st_mtime) > _MTIME_SLACK_S:
+            return f"timestamp differs: {rel}"
+    return None
+
+
 class BackupDaemon(threading.Thread):
-    """Periodically rsyncs all session folders to the backup drive using robocopy."""
+    """Periodically rsyncs all session folders to the backup drive using robocopy,
+    optionally deleting old local sessions that are fully backed up."""
 
     def __init__(self, data_dir: Path, rig_name: str, backup_root: str,
-                 interval_s: int, log_cb, status_cb):
+                 interval_s: int, log_cb, status_cb, auto_delete: bool = False):
         super().__init__(daemon=True)
         self._data_dir    = Path(data_dir)
         self._rig_name    = rig_name
@@ -444,21 +690,22 @@ class BackupDaemon(threading.Thread):
         self._log_cb      = log_cb
         self._status_cb   = status_cb
         self._stop        = threading.Event()
+        self.auto_delete  = auto_delete   # toggled live from the UI thread
 
     def run(self):
         self._status_cb("Running")
         while not self._stop.is_set():
             self._sync_all()
+            if self.auto_delete and not self._stop.is_set():
+                self._delete_synced()
             ts   = datetime.datetime.now().strftime("%H:%M")
             mins = self._interval // 60
             self._status_cb(f"Last sync: {ts}  ·  next in {mins} min")
             self._stop.wait(self._interval)
         self._status_cb("Stopped")
 
-    def _sync_all(self):
-        if not self._data_dir.exists():
-            self._log_cb(f"[ERROR] Data directory not found: {self._data_dir}\n")
-            return
+    def _find_sessions(self) -> list[tuple[Path, str]]:
+        """(session folder, subject) for every non-test session with a behavior/ folder."""
         sessions = []
         for d in sorted(self._data_dir.iterdir()):
             if not d.is_dir():
@@ -471,13 +718,23 @@ class BackupDaemon(threading.Thread):
             if "test" in subject.lower():
                 continue
             sessions.append((d, subject))
+        return sessions
+
+    def _backup_dir(self, session_path: Path, subject: str) -> Path:
+        return self._backup_root / self._rig_name / subject / session_path.name
+
+    def _sync_all(self):
+        if not self._data_dir.exists():
+            self._log_cb(f"[ERROR] Data directory not found: {self._data_dir}\n")
+            return
+        sessions = self._find_sessions()
 
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         self._log_cb(f"\n[{ts}] Syncing {len(sessions)} session(s)\n")
         for session_path, subject in sessions:
             if self._stop.is_set():
                 break
-            dst = self._backup_root / self._rig_name / subject / session_path.name
+            dst = self._backup_dir(session_path, subject)
             self._log_cb(f"  {session_path.name}\n    → {dst}\n")
             try:
                 dst.mkdir(parents=True, exist_ok=True)
@@ -495,6 +752,46 @@ class BackupDaemon(threading.Thread):
             except Exception as exc:
                 self._log_cb(f"    ✗ {exc}\n")
 
+    def _delete_synced(self):
+        """Delete local sessions that are old enough and fully mirrored on the backup drive."""
+        if not self._data_dir.exists():
+            return
+        cutoff = time.time() - _AUTO_DELETE_MIN_AGE_DAYS * 86400
+        old = []
+        for session_path, subject in self._find_sessions():
+            try:
+                newest = max(p.stat().st_mtime
+                             for p in [session_path, *session_path.rglob("*")])
+            except OSError:
+                continue
+            if newest < cutoff:
+                old.append((session_path, subject))
+        if not old:
+            return
+
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        self._log_cb(f"\n[{ts}] Auto-delete: checking {len(old)} session(s) "
+                     f"older than {_AUTO_DELETE_MIN_AGE_DAYS} days\n")
+        n_deleted, freed = 0, 0
+        for session_path, subject in old:
+            if self._stop.is_set() or not self.auto_delete:
+                break
+            self._log_cb(f"  {session_path.name}\n")
+            try:
+                problem = _backup_mismatch(session_path, self._backup_dir(session_path, subject))
+                if problem:
+                    self._log_cb(f"    – kept: {problem}\n")
+                    continue
+                size = sum(f.stat().st_size for f in session_path.rglob("*") if f.is_file())
+                shutil.rmtree(session_path)
+                n_deleted += 1
+                freed += size
+                self._log_cb(f"    ✓ deleted ({size / 1e9:.1f} GB)\n")
+            except Exception as exc:
+                self._log_cb(f"    ✗ {exc}\n")
+        if n_deleted:
+            self._log_cb(f"  Deleted {n_deleted} session(s), freed {freed / 1e9:.1f} GB\n")
+
     def stop(self):
         self._stop.set()
 
@@ -508,6 +805,7 @@ class BackupTab(ttk.Frame):
         self._queue: queue.Queue = queue.Queue()
         self._auto_var = tk.BooleanVar(value=False)
         self._interval_var = tk.IntVar(value=5)
+        self._delete_var = tk.BooleanVar(value=True)
         self._build_ui()
         self._poll()
 
@@ -550,6 +848,13 @@ class BackupTab(ttk.Frame):
         ttk.Spinbox(ctrl, from_=1, to=120, increment=1,
                     textvariable=self._interval_var, width=5).pack(side="left", padx=(4, 12))
 
+        # Deletion piggybacks on the backup loop, so it's only editable while that runs.
+        self._delete_chk = ttk.Checkbutton(
+            ctrl, text=f"Delete synced sessions older than {_AUTO_DELETE_MIN_AGE_DAYS} days",
+            variable=self._delete_var, command=self._on_delete_toggle, state="disabled",
+        )
+        self._delete_chk.pack(side="left", padx=(0, 12))
+
         self._status_var = tk.StringVar(value="Idle")
         ttk.Label(ctrl, textvariable=self._status_var, foreground="gray",
                   font=("TkDefaultFont", 8)).pack(side="left", padx=(4, 0))
@@ -568,8 +873,16 @@ class BackupTab(ttk.Frame):
     def _on_auto_toggle(self):
         if self._auto_var.get():
             self._start()
+            self._delete_chk.state(["!disabled"])
         else:
             self._stop()
+            self._delete_chk.state(["disabled"])
+
+    def _on_delete_toggle(self):
+        if self._daemon:
+            self._daemon.auto_delete = self._delete_var.get()
+            state = "on" if self._delete_var.get() else "off"
+            self._queue.put(("log", f"\nAuto-delete {state} (applies after the next sync)\n"))
 
     def _start(self):
         if self._daemon and self._daemon.is_alive():
@@ -580,6 +893,7 @@ class BackupTab(ttk.Frame):
             data_dir, rig_name, backup_root, interval_s,
             log_cb=lambda msg: self._queue.put(("log", msg)),
             status_cb=lambda s: self._queue.put(("status", s)),
+            auto_delete=self._delete_var.get(),
         )
         self._daemon.start()
 
@@ -637,6 +951,10 @@ class ConfigTab(ttk.Frame):
         self._lut_display:  "np.ndarray | None" = None
         self._lut_lat_disp: "np.ndarray | None" = None
         self._lut_ap_disp:  "np.ndarray | None" = None
+        self._lut_lat_unit: str = "au"
+        self._lut_ap_unit:  str = "au"
+        self._lut_value_label: str = "value"
+        self._lut_travel: float = 0.0
         self._build_ui()
         self._refresh_mouse_list()
 
@@ -711,6 +1029,7 @@ class ConfigTab(ttk.Frame):
             ("lick_response_time",    "Lick Response (s)",      4.0,  0.1,     60,   0.5),
             ("inter_trial_interval",  "ITI (s)",                2.0,  0.1,     60,   0.5),
             ("reward_size",           "Reward (µL)",            1.0,  0.1,     20,   0.1),
+            ("reward_delay",          "Reward Delay (s)",       0.1,  0.0,      5,  0.05),
             ("far_position",          "Far Position (mm)",      5.0,  0,       30,   0.5),
             ("close_position",        "Close Position (mm)",   14.5,  0,       30,   0.5),
             ("mouse_motor_hard_limit","Motor Limit (mm)",      15.0,  0,       30,   0.5),
@@ -721,6 +1040,9 @@ class ConfigTab(ttk.Frame):
         ]:
             var = self._add_spinrow(pg, label, default, lo, hi, step)
             var.trace_add("write", self._on_task_param_changed)
+            if key in ("far_position", "close_position"):
+                # Travel distance feeds the LUT speed guide
+                var.trace_add("write", lambda *_: self._schedule_lut_update())
             self._param_vars[key] = var
 
         # is_operant
@@ -896,6 +1218,31 @@ class ConfigTab(ttk.Frame):
         self._lut_offset_var.trace_add("write", lambda *_: self._schedule_lut_update())
         self._lut_scale_var.trace_add("write",  lambda *_: self._schedule_lut_update())
 
+        pb_row = ttk.Frame(lg)
+        pb_row.pack(fill="x", pady=1, padx=4)
+        self._pullback_en_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(pb_row, text="Max pull-back:", variable=self._pullback_en_var,
+                        command=self._on_pullback_toggled).pack(side="left")
+        self._pullback_var  = tk.DoubleVar(value=0.5)
+        self._pullback_spin = ttk.Spinbox(pb_row, from_=0, to=100, increment=0.1,
+                                          textvariable=self._pullback_var, width=9, format="%.2f",
+                                          state="disabled")
+        self._pullback_spin.pack(side="left", padx=(4, 0))
+        self._pullback_var.trace_add("write", lambda *_: self._schedule_lut_update())
+        ttk.Label(lg, text="Fastest the spout may retract (mm/s) when the mouse relaxes "
+                           "or pushes the wrong way. 0 = never retracts. Unticked = no limit.",
+                  foreground="gray", font=("TkDefaultFont", 7), wraplength=195,
+                  justify="left").pack(fill="x", padx=6, pady=(0, 2))
+
+        # Plain-language reading of the speed map (filled in by _update_speed_guide)
+        self._speed_guide_var = tk.StringVar()
+        ttk.Label(lg, textvariable=self._speed_guide_var, foreground="gray",
+                  font=("TkDefaultFont", 7), wraplength=195, justify="left").pack(fill="x", padx=6)
+        self._speed_warn_var = tk.StringVar()
+        ttk.Label(lg, textvariable=self._speed_warn_var, foreground="#d32f2f",
+                  font=("TkDefaultFont", 7, "bold"), wraplength=195,
+                  justify="left").pack(fill="x", padx=6, pady=(0, 2))
+
         rg = ttk.LabelFrame(col1, text="Force Input Range")
         rg.pack(fill="x")
         self._lat_min_var = self._add_spinrow(rg, "Lat min:", -2000, -9999, 9999, 100)
@@ -1005,7 +1352,7 @@ class ConfigTab(ttk.Frame):
         self._lut_ax  = self._lut_fig.add_subplot(111)
         _blank = np.zeros((100, 100))
         self._lut_im = self._lut_ax.imshow(
-            _blank, cmap="viridis", origin="lower", aspect="auto",
+            _blank, cmap="viridis", origin="upper", aspect="auto",
             extent=[-2000, 2000, -2000, 2000],
         )
         self._lut_cbar = self._lut_fig.colorbar(self._lut_im, ax=self._lut_ax,
@@ -1048,6 +1395,7 @@ class ConfigTab(ttk.Frame):
             for k in self._BLOCK_KEYS:
                 if k in self._blocks[0]:
                     self._params[k] = deepcopy(self._blocks[0][k])
+            self._params["lut_max_pullback"] = self._blocks[0].get("lut_max_pullback")
             self._refresh_block_selector()
         else:
             # Old format: merge LUT keys into current block only
@@ -1060,7 +1408,7 @@ class ConfigTab(ttk.Frame):
         "action_duration", "lick_response_time", "inter_trial_interval",
         "quiescence_duration", "quiescence_threshold",
         "is_operant", "instantaneous_mode", "motor_feedback",
-        "lut_offset", "lut_scale",
+        "lut_offset", "lut_scale", "lut_max_pullback",
         "lat_range_min", "lat_range_max", "ap_range_min", "ap_range_max",
         "lut_gaussians", "lut_steps",
     }
@@ -1071,10 +1419,10 @@ class ConfigTab(ttk.Frame):
 
     _BLOCK_KEYS = {
         "trial_number", "trial_length", "action_duration", "lick_response_time",
-        "inter_trial_interval", "reward_size", "far_position", "close_position",
+        "inter_trial_interval", "reward_size", "reward_delay", "far_position", "close_position",
         "quiescence_duration", "quiescence_threshold",
         "is_operant", "instantaneous_mode", "motor_feedback",
-        "lut_offset", "lut_scale",
+        "lut_offset", "lut_scale", "lut_max_pullback",
         "lat_range_min", "lat_range_max", "ap_range_min", "ap_range_max",
         "lut_gaussians", "lut_steps",
     }
@@ -1096,6 +1444,8 @@ class ConfigTab(ttk.Frame):
         for k in self._BLOCK_KEYS:
             if k in self._blocks[idx]:
                 self._params[k] = deepcopy(self._blocks[idx][k])
+        # Blocks saved before the pull-back cap existed are uncapped, not "keep previous block's cap"
+        self._params["lut_max_pullback"] = self._blocks[idx].get("lut_max_pullback")
         self._current_block = idx
         self._apply_params_to_ui()
 
@@ -1314,6 +1664,10 @@ class ConfigTab(ttk.Frame):
             self._lat_max_var.set(self._params.get("lat_range_max",  2000))
             self._ap_min_var.set(self._params.get("ap_range_min",  -2000))
             self._ap_max_var.set(self._params.get("ap_range_max",   2000))
+            pullback = self._params.get("lut_max_pullback")
+            self._pullback_en_var.set(pullback is not None)
+            self._pullback_var.set(pullback if pullback is not None else 0.5)
+            self._pullback_spin.config(state="normal" if pullback is not None else "disabled")
             gamma_val = self._params.get("camera_gamma")
             enabled   = gamma_val is not None
             self._gamma_en_var.set(enabled)
@@ -1356,6 +1710,18 @@ class ConfigTab(ttk.Frame):
             self._params[key] = val
             if key in self._BLOCK_KEYS and self._blocks:
                 self._blocks[self._current_block][key] = val
+
+    def _get_pullback_cap(self) -> "float | None":
+        if not self._pullback_en_var.get():
+            return None
+        try:
+            return abs(float(self._pullback_var.get()))
+        except Exception:
+            return None
+
+    def _on_pullback_toggled(self):
+        self._pullback_spin.config(state="normal" if self._pullback_en_var.get() else "disabled")
+        self._schedule_lut_update()
 
     def _on_gamma_toggled(self, cam: int = 1):
         if cam == 1:
@@ -1552,11 +1918,27 @@ class ConfigTab(ttk.Frame):
             return
         try:
             x, y = event.xdata, event.ydata
-            # Find the nearest grid point in the same coordinate arrays the contour uses
-            col = int(np.argmin(np.abs(self._lut_lat_disp - x)))
-            row = int(np.argmin(np.abs(self._lut_ap_disp  - y)))
+            n_rows, n_cols = self._lut_display.shape
+            lat0, lat1 = self._lut_lat_disp[0], self._lut_lat_disp[-1]
+            ap0,  ap1  = self._lut_ap_disp[0],  self._lut_ap_disp[-1]
+            # Mirror imshow's own linear index<->extent placement rather than
+            # searching for the nearest matching calibrated value: calibration
+            # clamps past the measured range, so many rows/cols can share the
+            # same value there and a value-search can't tell them apart.
+            col = round((x - lat0) / (lat1 - lat0) * (n_cols - 1))
+            row = round((y - ap0) / (ap1 - ap0) * (n_rows - 1))
+            col = int(min(max(col, 0), n_cols - 1))
+            row = int(min(max(row, 0), n_rows - 1))
             val = self._lut_display[row, col]
-            self._lut_hover_var.set(f"x={x:.3g}   y={y:.3g}   value={val:.4g}")
+            lat_unit = getattr(self, "_lut_lat_unit", "au")
+            ap_unit = getattr(self, "_lut_ap_unit", "au")
+            value_label = getattr(self, "_lut_value_label", "value")
+            travel_txt = ""
+            if value_label.startswith("speed") and val > 0 and self._lut_travel > 0:
+                travel_txt = f"   ({self._lut_travel:.3g} mm in {self._lut_travel / val:.2g} s)"
+            self._lut_hover_var.set(
+                f"lateral={x:.3g} {lat_unit}   AP={y:.3g} {ap_unit}   {value_label}={val:.4g}{travel_txt}"
+            )
         except Exception:
             self._lut_hover_var.set("")
 
@@ -1573,6 +1955,7 @@ class ConfigTab(ttk.Frame):
                     blk[key] = getattr(self, attr).get()
                 except Exception:
                     pass
+            blk["lut_max_pullback"] = self._get_pullback_cap()
         if hasattr(self, "_lut_update_job"):
             self.after_cancel(self._lut_update_job)
         self._lut_update_job = self.after(80, self._update_lut_preview)
@@ -1617,30 +2000,40 @@ class ConfigTab(ttk.Frame):
 
             self._lut_ax.set_xlabel(lat_label, fontsize=8)
             self._lut_ax.set_ylabel(ap_label, fontsize=8)
+            self._lut_lat_unit = "g" if (cal and "lat" in cal) else "au"
+            self._lut_ap_unit = "g" if (cal and "ap" in cal) else "au"
             inst = self._instantaneous_mode_var.get()
             if inst:
-                display = matrix * p.get("lut_scale", 1.0)
+                raw_display = matrix * p.get("lut_scale", 1.0)
+                display = np.clip(raw_display, _POS_MIN, 1.0)
+                clipped = bool((raw_display < _POS_MIN).any() or (raw_display > 1.0).any())
                 self._lut_im.set_cmap(_POS_CMAP)
                 self._lut_im.set_data(display)
                 self._lut_im.set_extent([lat_disp[0], lat_disp[-1], ap_disp[-1], ap_disp[0]])
                 self._lut_im.set_clim(0, 1)
-                self._lut_cbar.set_label("Lickport Position (0→1)", fontsize=8)
+                self._lut_cbar.set_label("Lickport Position (0→1]", fontsize=8)
+                self._lut_value_label = "position"
                 n_g = len(p.get("lut_gaussians", []))
                 n_s = len(p.get("lut_steps", []))
+                warn = "  [capped — raw values exceeded (0,1]]" if clipped else ""
                 self._lut_ax.set_title(
                     f"Position LUT  |  scale×{p['lut_scale']:.2f}  "
-                    f"{n_g}G + {n_s}S  [red = above threshold]",
+                    f"{n_g}G + {n_s}S{warn}",
                     fontsize=8,
                 )
+                self._speed_guide_var.set("Instantaneous mode: the map is a spout position, not a speed.")
+                self._speed_warn_var.set("")
             else:
                 n_g = len(p.get("lut_gaussians", []))
                 n_s = len(p.get("lut_steps", []))
-                display = matrix * p.get("lut_scale", 1.0)
+                display = apply_pullback_cap(matrix * p.get("lut_scale", 1.0), p)
+                self._update_speed_guide(p, display)
                 self._lut_im.set_cmap("viridis")
                 self._lut_im.set_data(display)
                 self._lut_im.set_extent([lat_disp[0], lat_disp[-1], ap_disp[-1], ap_disp[0]])
                 self._lut_im.set_clim(display.min(), display.max())
                 self._lut_cbar.set_label("Speed (mm/s)", fontsize=8)
+                self._lut_value_label = "speed (mm/s)"
                 self._lut_ax.set_title(
                     f"Speed LUT  |  offset={p['lut_offset']:.2f}  scale×{p['lut_scale']:.2f}  "
                     f"{n_g}G + {n_s}S",
@@ -1668,8 +2061,14 @@ class ConfigTab(ttk.Frame):
                     if levels:
                         before_c = set(id(c) for c in self._lut_ax.collections)
                         before_t = set(id(t) for t in self._lut_ax.texts)
+                        # Match imshow's linear index<->extent placement (see
+                        # _on_lut_hover) instead of the true calibrated lat_disp/
+                        # ap_disp, which can clamp to the same value past the
+                        # measured calibration range and no longer match the image.
+                        lat_lin = np.linspace(lat_disp[0], lat_disp[-1], len(lat_disp))
+                        ap_lin  = np.linspace(ap_disp[0], ap_disp[-1], len(ap_disp))
                         cs = self._lut_ax.contour(
-                            lat_disp, ap_disp, display, levels=levels,
+                            lat_lin, ap_lin, display, levels=levels,
                             colors="white", linewidths=0.8, linestyles="dashed",
                         )
                         self._lut_ax.clabel(cs, fmt="%.2g", fontsize=7)
@@ -1683,6 +2082,41 @@ class ConfigTab(ttk.Frame):
             self._lut_canvas.draw_idle()
         except Exception:
             pass
+
+    def _update_speed_guide(self, p: dict, display) -> None:
+        """Describe the speed map in plain terms: what counts as slow/fast for this
+        travel distance and motor, and what the map does at rest and at full push."""
+        travel = float(p.get("close_position") or 0.0) - float(p.get("far_position") or 0.0)
+        self._lut_travel = travel
+        try:
+            with open(LOCAL_DIR / "AindBehaviorTelekinesisRig.json", encoding="utf-8") as f:
+                motor_max = spout_max_speed(json.load(f))
+        except Exception:
+            motor_max = None
+        rest = lut_speed_at(p)
+        top  = float(display.max())
+
+        lines = []
+        if travel > 0:
+            lines.append(f"Speed guide for {travel:.1f} mm travel:")
+            lines.append(f"  slow < {travel / 5:.1f} mm/s (over 5 s)")
+            lines.append(f"  fast > {travel:.1f} mm/s (under 1 s)")
+            if motor_max:
+                lines.append(f"  motor max ≈ {motor_max:.0f} mm/s")
+            push_txt = f"{top:.1f} mm/s ({travel / top:.1f} s)" if top > 0 else "never moves forward"
+            lines.append(f"Full push: {push_txt}")
+        rest_txt = "retracts" if rest < 0 else ("holds still" if rest == 0 else "moves forward")
+        lines.append(f"At rest: {rest:+.2f} mm/s ({rest_txt})")
+        self._speed_guide_var.set("\n".join(lines))
+
+        warnings = []
+        if rest > 0:
+            warnings.append("⚠ Spout moves toward the mouse on its own: lower the offset "
+                            "until the rest speed is negative.")
+        if motor_max and top > motor_max:
+            warnings.append(f"⚠ Full push ({top:.1f} mm/s) is faster than the motor ({motor_max:.0f} mm/s): "
+                            "the spout lags and reward can come before it arrives.")
+        self._speed_warn_var.set("\n".join(warnings))
 
     # ── Config generation ──────────────────────────────────────────────────────
 
@@ -1705,6 +2139,7 @@ class ConfigTab(ttk.Frame):
                 p[key] = getattr(self, attr).get()
             except Exception:
                 pass
+        p["lut_max_pullback"] = self._get_pullback_cap()
         p["camera_gamma"]  = self._gamma_var.get()  if self._gamma_en_var.get()  else None
         p["camera2_gamma"] = self._gamma2_var.get() if self._gamma2_en_var.get() else None
         p["is_operant"]           = self._is_operant_var.get()
@@ -1742,6 +2177,7 @@ class ConfigTab(ttk.Frame):
         ("lick_response_time",   "Response time (s)"),
         ("inter_trial_interval", "ITI (s)"),
         ("reward_size",          "Reward (µL)"),
+        ("reward_delay",         "Reward delay (s)"),
         ("far_position",         "Far pos (mm)"),
         ("close_position",       "Close pos (mm)"),
         ("quiescence_duration",  "Quiescence dur (s)"),
@@ -1751,6 +2187,7 @@ class ConfigTab(ttk.Frame):
         ("motor_feedback",       "Motor feedback"),
         ("lut_offset",           "LUT offset"),
         ("lut_scale",            "LUT scale"),
+        ("lut_max_pullback",     "Max pull-back (mm/s)"),
         ("lat_range_min",        "Lat min"),
         ("lat_range_max",        "Lat max"),
         ("ap_range_min",         "AP min"),
@@ -1773,7 +2210,7 @@ class ConfigTab(ttk.Frame):
         for block in blocks:
             bp = {**p, **block}
             matrix, lat_vec, ap_vec = compute_lut_matrix(bp)
-            display = matrix * bp.get("lut_scale", 1.0)
+            display = apply_pullback_cap(matrix * bp.get("lut_scale", 1.0), bp)
             if cal and "lat" in cal:
                 lv, lg = cal["lat"]
                 ix = np.argsort(lv)
@@ -1820,7 +2257,7 @@ class ConfigTab(ttk.Frame):
                 zip(axes, all_displays, all_lat_disp, all_ap_disp)):
             im = ax.imshow(
                 display, cmap="viridis", vmin=vmin, vmax=vmax,
-                extent=[lat_d[0], lat_d[-1], ap_d[-1], ap_d[0]],
+                origin="upper", extent=[lat_d[0], lat_d[-1], ap_d[-1], ap_d[0]],
                 aspect="auto",
             )
             ax.set_xlim(x_lo, x_hi)
@@ -1920,7 +2357,7 @@ class ConfigTab(ttk.Frame):
             experiment="Isometric Task",
             subject=mouse_name,
             notes=self._notes_var.get(),
-            allow_dirty_repo=True,
+            allow_dirty_repo=False,
             skip_hardware_validation=False,
             experimenter=[self._exp_var.get()],
         )
@@ -1935,6 +2372,9 @@ class ConfigTab(ttk.Frame):
         data_directory = "C:\\Data"
         # Block 0 drives initial motor position (spout starts at close_pos)
         block0 = {**p, **self._blocks[0]}
+        if not rig_path.exists():
+            with open(rig_path, "w", encoding="utf-8") as f:
+                json.dump(build_default_rig_json(), f, indent=2)
         if rig_path.exists():
             with open(rig_path, encoding="utf-8") as f:
                 rig_json = json.load(f)
@@ -1983,6 +2423,7 @@ class ConfigTab(ttk.Frame):
 
         block_generators = []
         action_luts: dict = {}
+        action_sources = load_action_sources()
 
         for i, block_dict in enumerate(blocks):
             bp        = {**mouse_p, **block_dict}
@@ -2004,17 +2445,27 @@ class ConfigTab(ttk.Frame):
                 else None
             )
 
+            instantaneous = bool(bp.get("instantaneous_mode"))
+            if instantaneous:
+                # Instantaneous mode samples the LUT directly as a position (not a
+                # speed to integrate). The LUT is authored so that a display value
+                # of 1 marks "close position, rewarded" — after save_lut_image's
+                # normalisation that display value lands at pixel 512 / lut_max.
+                upper_threshold = 512 / lut_max
+            else:
+                upper_threshold = 512 * (close_pos - far_pos) / lut_max
+
             prototype_trial = tl.Action(
                 reward_probability=tl.scalar_value(1),
                 reward_amount=tl.scalar_value(bp["reward_size"]),
-                reward_delay=tl.scalar_value(0),
+                reward_delay=tl.scalar_value(bp.get("reward_delay", 0.1)),
                 action_duration=tl.scalar_value(bp.get("action_duration", 0.1)),
                 is_operant=bool(bp.get("is_operant", False)),
                 time_to_collect=tl.scalar_value(bp["lick_response_time"]),
                 lower_action_threshold=tl.scalar_value(0),
-                upper_action_threshold=tl.scalar_value(512 * (close_pos - far_pos) / lut_max),
+                upper_action_threshold=tl.scalar_value(upper_threshold),
                 continuous_feedback=feedback,
-                action_type="instantaneous" if bp.get("instantaneous_mode") else "integrated",
+                action_type="instantaneous" if instantaneous else "integrated",
             )
 
             block_generators.append(tl.BlockGenerator(
@@ -2030,8 +2481,9 @@ class ConfigTab(ttk.Frame):
                         has_cue=True,
                         action=prototype_trial,
                     ),
-                    action_source_0=tl.LoadCellActionSource(channel=0),
-                    action_source_1=tl.LoadCellActionSource(channel=1),
+                    # Input channel for each action is set in the Rig tab (rig JSON 'action_sources').
+                    action_source_0=make_action_source(action_sources["action0"]),
+                    action_source_1=make_action_source(action_sources["action1"]),
                     sampler=tl.LutSampler2D(lut_reference=lut_ref),
                 ),
             ))
@@ -2407,6 +2859,8 @@ class RigTab(ttk.Frame):
     RIG_PATH = LOCAL_DIR / "AindBehaviorTelekinesisRig.json"
 
     MOTOR_MODES = {"QUIET": 0, "DYNAMIC": 1}
+    AXIS_X, AXIS_Z = 1, 4   # aind_manipulator.Axis values
+    OPHYS_TYPES = ["none", "bergamo", "slap2p"]
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -2447,15 +2901,27 @@ class RigTab(ttk.Frame):
             self._port_vars[key] = var
 
         # Motor mode
-        mg = ttk.LabelFrame(left, text="Manipulator (Y1)")
+        mg = ttk.LabelFrame(left, text="Manipulator")
         mg.pack(fill="x", pady=(0, 6))
         row = ttk.Frame(mg)
-        row.pack(fill="x", padx=4, pady=4)
-        ttk.Label(row, text="Operation Mode:", width=18, anchor="e").pack(side="left")
+        row.pack(fill="x", padx=4, pady=(4, 2))
+        ttk.Label(row, text="Y1 Operation Mode:", width=18, anchor="e").pack(side="left")
         self._motor_mode_var = tk.StringVar(value="QUIET")
         ttk.Combobox(row, textvariable=self._motor_mode_var,
                      values=list(self.MOTOR_MODES.keys()),
                      state="readonly", width=10).pack(side="left", padx=(4, 0))
+        self._axis_max_vars: dict = {}
+        for _ax, _label, _key in [(self.AXIS_X, "X Max Limit (mm):", "x_max_limit"),
+                                  (self.AXIS_Z, "Z Max Limit (mm):", "z_max_limit")]:
+            row = ttk.Frame(mg)
+            row.pack(fill="x", padx=4, pady=2)
+            ttk.Label(row, text=_label, width=18, anchor="e").pack(side="left")
+            _v = tk.DoubleVar(value=DEFAULT_RIG[_key])
+            ttk.Spinbox(row, from_=0, to=100, increment=0.5, textvariable=_v,
+                        width=8, format="%.1f").pack(side="left", padx=(4, 0))
+            self._axis_max_vars[_ax] = _v
+        ttk.Label(mg, text="Y1 limit and start position are per-mouse (Task Config tab).",
+                  foreground="gray").pack(anchor="w", padx=4, pady=(0, 4))
 
         # Load cell calibration channels
         lcg = ttk.LabelFrame(left, text="Load Cell Calibration Channels")
@@ -2471,14 +2937,15 @@ class RigTab(ttk.Frame):
         for _ch in range(8):
             _row = ttk.Frame(lcg)
             _row.pack(fill="x", padx=4, pady=1)
-            _en  = tk.BooleanVar(value=_ch < 3)
+            _lc_def = next((c for c in DEFAULT_RIG["lc_channels"] if c["channel"] == _ch), None)
+            _en  = tk.BooleanVar(value=_lc_def is not None)
             ttk.Checkbutton(_row, variable=_en).pack(side="left")
             ttk.Label(_row, text=str(_ch), width=3).pack(side="left")
-            _off = tk.IntVar(value=0)
+            _off = tk.IntVar(value=(_lc_def or {}).get("offset", 0))
             ttk.Spinbox(_row, from_=-255, to=255, textvariable=_off, width=6).pack(side="left")
-            _base = tk.StringVar(value="0.0")
+            _base = tk.StringVar(value=str((_lc_def or {}).get("baseline", 0.0)))
             ttk.Entry(_row, textvariable=_base, width=8).pack(side="left", padx=(2, 0))
-            _slope = tk.StringVar(value="1.0")
+            _slope = tk.StringVar(value=str((_lc_def or {}).get("slope", 1.0)))
             ttk.Entry(_row, textvariable=_slope, width=7).pack(side="left", padx=(2, 0))
             self._lc_channel_vars.append({
                 "enabled": _en, "offset": _off,
@@ -2504,12 +2971,12 @@ class RigTab(ttk.Frame):
         # Main camera (global settings — not per-mouse)
         cg = ttk.LabelFrame(right, text="Main Camera (Global Settings)")
         cg.pack(fill="x", pady=(0, 6))
-        self._cam_name_var   = self._entry_row(cg, "Camera Name:", "MainCamera")
-        self._cam_serial_var = self._entry_row(cg, "Serial Number:", "25312141")
+        self._cam_name_var   = self._entry_row(cg, "Camera Name:", DEFAULT_RIG["camera_name"])
+        self._cam_serial_var = self._entry_row(cg, "Serial Number:", DEFAULT_RIG["camera_serial"])
         row = ttk.Frame(cg)
         row.pack(fill="x", pady=2, padx=4)
         ttk.Label(row, text="Frame Rate (fps):", width=20, anchor="e").pack(side="left")
-        self._cam_fps_var = tk.DoubleVar(value=80)
+        self._cam_fps_var = tk.DoubleVar(value=DEFAULT_RIG["camera_frame_rate"])
         ttk.Spinbox(row, from_=1, to=500, increment=5,
                     textvariable=self._cam_fps_var, width=9, format="%.0f").pack(side="left", padx=(4, 0))
 
@@ -2525,11 +2992,11 @@ class RigTab(ttk.Frame):
         c2g.pack(fill="x", pady=(0, 6))
         en_row = ttk.Frame(c2g)
         en_row.pack(fill="x", pady=2, padx=4)
-        self._cam2_enabled_var = tk.BooleanVar(value=False)
+        self._cam2_enabled_var = tk.BooleanVar(value=DEFAULT_RIG["camera2_enabled"])
         ttk.Checkbutton(en_row, text="Enable second camera",
                         variable=self._cam2_enabled_var).pack(side="left")
-        self._cam2_name_var   = self._entry_row(c2g, "Camera Name:", "SecondCamera")
-        self._cam2_serial_var = self._entry_row(c2g, "Serial Number:", "25380286")
+        self._cam2_name_var   = self._entry_row(c2g, "Camera Name:", DEFAULT_RIG["camera2_name"])
+        self._cam2_serial_var = self._entry_row(c2g, "Serial Number:", DEFAULT_RIG["camera2_serial"])
 
         # Info label
         info = ttk.Label(right,
@@ -2568,6 +3035,49 @@ class RigTab(ttk.Frame):
                    command=lambda: self._refresh_cal_display(self._rig_name_var.get().strip())
                    ).pack(anchor="w", padx=4, pady=(4, 4))
 
+        # ── Third column: task wiring + imaging ───────────────────────────────
+        third = ttk.Frame(top)
+        third.pack(side="left", fill="y", padx=(8, 0))
+
+        ag = ttk.LabelFrame(third, text="Task Axis Mapping (Action Sources)")
+        ag.pack(fill="x", pady=(0, 6))
+        self._action_src_vars: dict = {}
+        for key, label in [("action0", "Action 0:"), ("action1", "Action 1:")]:
+            row = ttk.Frame(ag)
+            row.pack(fill="x", padx=4, pady=2)
+            ttk.Label(row, text=label, width=10, anchor="e").pack(side="left")
+            var = tk.StringVar(value=action_source_label(DEFAULT_RIG["action_sources"][key]))
+            ttk.Combobox(row, textvariable=var, values=list(ACTION_SOURCE_OPTIONS),
+                         state="readonly", width=16).pack(side="left", padx=(4, 0))
+            self._action_src_vars[key] = var
+        ttk.Label(ag, text="Applied to the task logic at session start.",
+                  foreground="gray", justify="left").pack(anchor="w", padx=4, pady=(0, 4))
+
+        og = ttk.LabelFrame(third, text="Ophys Interface")
+        og.pack(fill="x", pady=(0, 6))
+        row = ttk.Frame(og)
+        row.pack(fill="x", padx=4, pady=2)
+        ttk.Label(row, text="Interface:", width=17, anchor="e").pack(side="left")
+        self._ophys_type_var = tk.StringVar(value="none")
+        ttk.Combobox(row, textvariable=self._ophys_type_var, values=self.OPHYS_TYPES,
+                     state="readonly", width=10).pack(side="left", padx=(4, 0))
+        self._ophys_vars: dict = {}
+        self._ophys_rows: dict = {}
+        for key, label, default, only in [
+            ("delay_trial",       "Trial Delay (s):",       0.0, None),
+            ("delay_ready_start", "Ready→Start Delay (s):", 0.2, "slap2p"),
+            ("timeout_for_error", "Ready Timeout (s):",     5.0, "slap2p"),
+        ]:
+            row = ttk.Frame(og)
+            ttk.Label(row, text=label, width=17, anchor="e").pack(side="left")
+            v = tk.DoubleVar(value=default)
+            ttk.Spinbox(row, from_=0, to=1000, increment=0.1, textvariable=v,
+                        width=8, format="%.2f").pack(side="left", padx=(4, 0))
+            self._ophys_vars[key] = v
+            self._ophys_rows[key] = (row, only)
+        self._ophys_type_var.trace_add("write", lambda *_: self._refresh_ophys_rows())
+        self._refresh_ophys_rows()
+
         # ── Bottom buttons ─────────────────────────────────────────────────────
         bf = ttk.Frame(self)
         bf.pack(fill="x", padx=8, pady=(0, 6))
@@ -2575,6 +3085,14 @@ class RigTab(ttk.Frame):
         ttk.Button(bf, text="Save Rig JSON",         command=self._on_save).pack(side="left", padx=6)
         self._status_lbl = ttk.Label(bf, text="", foreground="gray")
         self._status_lbl.pack(side="left", padx=8)
+
+    def _refresh_ophys_rows(self):
+        kind = self._ophys_type_var.get()
+        for row, _ in self._ophys_rows.values():
+            row.pack_forget()
+        for row, only in self._ophys_rows.values():
+            if kind != "none" and (only is None or only == kind):
+                row.pack(fill="x", padx=4, pady=2)
 
     @staticmethod
     def _entry_row(parent, label: str, default: str) -> tk.StringVar:
@@ -2596,7 +3114,7 @@ class RigTab(ttk.Frame):
                 rig = json.load(f)
 
             def _port(section):
-                return rig.get(section, {}).get("port_name", "")
+                return (rig.get(section) or {}).get("port_name", "")
 
             self._port_vars["port_behavior"].set(_port("harp_behavior"))
             self._port_vars["port_load_cells"].set(_port("harp_load_cells"))
@@ -2611,6 +3129,19 @@ class RigTab(ttk.Frame):
                 mode_int = y1_cfg.get("motor_operation_mode", 0)
                 mode_str = "DYNAMIC" if mode_int == 1 else "QUIET"
                 self._motor_mode_var.set(mode_str)
+            for ax in ax_cfg:
+                if ax.get("axis") in self._axis_max_vars and ax.get("max_limit") is not None:
+                    self._axis_max_vars[ax["axis"]].set(float(ax["max_limit"]))
+
+            sources = {**DEFAULT_RIG["action_sources"], **(rig.get("action_sources") or {})}
+            for key, var in self._action_src_vars.items():
+                var.set(action_source_label(sources[key]))
+
+            ophys = rig.get("ophys_interface")
+            self._ophys_type_var.set(ophys.get("interface", "none") if ophys else "none")
+            for key, v in self._ophys_vars.items():
+                if ophys and key in ophys:
+                    v.set(float(ophys[key]))
 
             zmq = rig.get("networking", {}).get("zmq_publisher", {})
             self._zmq_conn_var.set(zmq.get("connection_string", "@tcp://localhost:5556"))
@@ -2627,16 +3158,16 @@ class RigTab(ttk.Frame):
                 cam1_name, cam1 = cam_items[0]
                 self._cam_name_var.set(cam1_name)
                 self._cam_serial_var.set(cam1.get("serial_number", ""))
-                self._cam_fps_var.set(cam_ctrl.get("frame_rate", 80))
+                self._cam_fps_var.set(cam_ctrl.get("frame_rate", DEFAULT_RIG["camera_frame_rate"]))
                 self._cam_bin_var.set(cam1.get("binning", 2))
             else:
-                self._cam_fps_var.set(cam_ctrl.get("frame_rate", 80))
+                self._cam_fps_var.set(cam_ctrl.get("frame_rate", DEFAULT_RIG["camera_frame_rate"]))
 
             if len(cam_items) >= 2:
                 cam2_name, cam2 = cam_items[1]
                 self._cam2_enabled_var.set(True)
                 self._cam2_name_var.set(cam2_name)
-                self._cam2_serial_var.set(cam2.get("serial_number", "25380286"))
+                self._cam2_serial_var.set(cam2.get("serial_number", DEFAULT_RIG["camera2_serial"]))
             else:
                 self._cam2_enabled_var.set(False)
 
@@ -2690,14 +3221,23 @@ class RigTab(ttk.Frame):
             messagebox.showerror("Rig Save Error", str(exc), parent=self)
 
     def _save_rig(self):
-        if not self.RIG_PATH.exists():
-            raise FileNotFoundError(f"{self.RIG_PATH} not found")
-        with open(self.RIG_PATH, encoding="utf-8") as f:
-            rig = json.load(f)
+        if self.RIG_PATH.exists():
+            with open(self.RIG_PATH, encoding="utf-8") as f:
+                rig = json.load(f)
+        else:
+            # First save: start from a full default rig built from the pydantic models
+            rig = build_default_rig_json()
+            self.RIG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
         def _set_port(section, value):
             if section in rig and rig[section] is not None:
                 rig[section]["port_name"] = value
+
+        if rig.get("harp_load_cells") is None and self._port_vars["port_load_cells"].get():
+            rig["harp_load_cells"] = {
+                "device_type": "LoadCells", "calibration": {"date": None, "channels": []},
+                "who_am_i": 1232, "serial_number": None,
+            }
 
         _set_port("harp_behavior",       self._port_vars["port_behavior"].get())
         _set_port("harp_load_cells",     self._port_vars["port_load_cells"].get())
@@ -2710,6 +3250,23 @@ class RigTab(ttk.Frame):
         for ax in ax_cfg:
             if ax.get("axis") == 2:  # Y1 only
                 ax["motor_operation_mode"] = mode_int
+            elif ax.get("axis") in self._axis_max_vars:
+                ax["max_limit"] = float(self._axis_max_vars[ax["axis"]].get())
+
+        rig["action_sources"] = {
+            key: dict(ACTION_SOURCE_OPTIONS[var.get()])
+            for key, var in self._action_src_vars.items()
+        }
+
+        kind = self._ophys_type_var.get()
+        if kind == "none":
+            rig["ophys_interface"] = None
+        else:
+            ophys = {"interface": kind}
+            for key, (_, only) in self._ophys_rows.items():
+                if only is None or only == kind:
+                    ophys[key] = float(self._ophys_vars[key].get())
+            rig["ophys_interface"] = ophys
 
         zmq = rig.setdefault("networking", {}).setdefault("zmq_publisher", {})
         zmq["connection_string"] = self._zmq_conn_var.get()
